@@ -123,11 +123,12 @@ def apply_material_variant(scene: bpy.types.Scene, options: CharacterMaterialOpt
     else:
         limits.append('Full lighting retains the existing mathematical kernels; only the authoring interface is simplified.')
         if options.weather.quality == 'full' and options.weather.effects:
-            from character_simple_full_weather import FullWeatherOptions, filtered_weather_controls
+            from character_simple_full_weather import FullWeatherOptions, bind_curve_weather, filtered_weather_controls
             from character_weather_panel import weather_groups
             sources = {tree.as_pointer(): tree for material in source_materials(scene) for tree in weather_groups(material)}
             replacements = {pointer: filtered_weather_controls(tree, FullWeatherOptions(options.weather.effects))
                             for pointer, tree in sources.items()}
+            bind_curve_weather(scene, replacements)
             for tree in (*bpy.data.node_groups, *(material.node_tree for material in source_materials(scene))):
                 for node in tree.nodes:
                     if node.type == 'GROUP' and node.node_tree is not None and node.node_tree.as_pointer() in replacements:

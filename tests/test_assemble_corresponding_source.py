@@ -32,6 +32,7 @@ class CorrespondingSourcePathTests(unittest.TestCase):
 
     def test_excludes_generated_game_and_sdk_payloads(self) -> None:
         for value in (
+            "webui/INTEGRATION-AUDIT.md",
             "webui/dist/assets/app.js",
             "src/extractor_core/__pycache__/lz4_numba.pyc",
             "webui/.playwright-cli/traces/page.jpeg",

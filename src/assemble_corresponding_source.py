@@ -18,6 +18,7 @@ else:
 
 SOURCE_KIT_FORMAT = "EndfieldCorrespondingSourceKit/1"
 SOURCE_ROOTS = frozenset({"docs", "dotnet", "patches", "schemas", "src", "tests", "third_party", "webui"})
+EXCLUDED_SOURCE_PATHS = frozenset({"webui/integration-audit.md"})
 ROOT_SOURCE_NAMES = frozenset(
     {
         ".gitattributes",
@@ -195,6 +196,8 @@ def is_source_package_path(path: PurePosixPath) -> bool:
 
     parts = tuple(part.casefold() for part in path.parts)
     if not parts or path.is_absolute() or any(part in {"", ".", ".."} for part in parts):
+        return False
+    if path.as_posix().casefold() in EXCLUDED_SOURCE_PATHS:
         return False
     if set(parts) & {part.casefold() for part in GENERATED_PARTS}:
         return False

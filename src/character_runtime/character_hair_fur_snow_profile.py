@@ -216,7 +216,14 @@ def attach_profile_hair_fur_snow(profile_path: Path, controls: bpy.types.ShaderN
         packed = tuple(item for item in tree.nodes if item.type == 'TEX_IMAGE' and item.get('source_slot') == '_MetallicGlossMap')
         if len(packed) != 1 or 'Metallic Gloss B' not in instance.inputs:
             raise ValueError('Mapped Hair/Fur snow requires the exact source MetallicGlossMap B kernel: ' + tree.name)
-        tree.links.new(by_label(tree, 'R metallic / G specular / B AO / A smoothness').outputs['Blue'], instance.inputs['Metallic Gloss B'])
+        channel_label = 'R metallic / G specular / B AO / A smoothness'
+        if not hair and json.loads(tree['source_floats'])['_UseMetallicGlossMap'] == 0.0:
+            # Sample the retained mask for snow without enabling packed metallic or AO on dry fur.
+            channels = node(tree, 'ShaderNodeSeparateColor', channel_label, 'Fur Snow Surface')
+            tree.links.new(packed[0].outputs['Color'], channels.inputs[0])
+        else:
+            channels = by_label(tree, channel_label)
+        tree.links.new(channels.outputs['Blue'], instance.inputs['Metallic Gloss B'])
         if not hair:
             # Vertex TEXCOORD1 is transformed by BaseMap_ST before snow sampling.
             base = tuple(item for item in tree.nodes if item.type == 'TEX_IMAGE' and item.get('source_slot') == '_BaseMap')
@@ -305,7 +312,9 @@ def verify_profile_hair_fur_snow(receipt: dict[str, object]) -> dict[str, object
             projection_node = linked_source(instance.inputs[label]).node
             if projection_node.type != 'ATTRIBUTE' or not projection_node.attribute_name:
                 raise AssertionError('Saved Hair/Fur explicit projection is disconnected')
-        if linked_source(instance.inputs['Metallic Gloss B']) != by_label(tree, 'R metallic / G specular / B AO / A smoothness').outputs['Blue']:
+        channels = by_label(tree, 'R metallic / G specular / B AO / A smoothness')
+        if (linked_source(instance.inputs['Metallic Gloss B']) != channels.outputs['Blue']
+                or linked_source(channels.inputs[0]).node.get('source_slot') != '_MetallicGlossMap'):
             raise AssertionError('Saved mapped Hair/Fur packed B mask differs')
         if row['family'] == 'HGRP/CharacterNPR_Hair' and row.get('wet_before_snow') is not None:
             from character_hair_wet_profile import verify_hair_wet_before_snow
@@ -315,8 +324,8 @@ def verify_profile_hair_fur_snow(receipt: dict[str, object]) -> dict[str, object
                 from character_fur_wet_profile import verify_fur_wet_before_snow
                 verify_fur_wet_before_snow(tree, _object(row['wet_before_snow'], 'Fur wet binding'))
             base = tuple(item for item in tree.nodes if item.type == 'TEX_IMAGE' and item.get('source_slot') == '_BaseMap')
-            if len(base) != 1 or linked_source(instance.inputs['UV']) != linked_source(base[0].inputs['Vector']) or linked_source(instance.inputs['Metallic Gloss B']) != by_label(tree, 'R metallic / G specular / B AO / A smoothness').outputs['Blue']:
-                raise AssertionError('Saved Fur source UV or packed B mask differs')
+            if len(base) != 1 or linked_source(instance.inputs['UV']) != linked_source(base[0].inputs['Vector']):
+                raise AssertionError('Saved Fur source UV differs')
     for raw in receipt['source_files']:
         row = _object(raw, 'Hair/Fur source fingerprint')
         if file_digest(Path(_string(row.get('path'), 'Hair/Fur source path'))) != row.get('sha256'):

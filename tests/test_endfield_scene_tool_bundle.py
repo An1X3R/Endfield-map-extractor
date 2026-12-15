@@ -34,6 +34,8 @@ class SceneToolBundleIntegrationTests(unittest.TestCase):
                 self.assertFalse(Path(output["path"]).is_absolute())
                 self.assertFalse(Path(output["assembly"]["path"]).is_absolute())
                 self.assertTrue(all(not Path(row["path"]).is_absolute() for row in output["runtimeFiles"]))
+                self.assertTrue(all(Path(row["path"]).suffix.casefold() != ".pdb" for row in output["runtimeFiles"]))
+            self.assertFalse(any(destination.rglob("*.pdb")))
             moved = root / "relocated-scene"
             destination.rename(moved)
             discovered = load_cached_scene_helper_report(moved, SRC_ROOT)

@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
-import json
 from pathlib import Path
 
 import bpy
@@ -278,6 +277,15 @@ def verify_fur_curve_snow(receipt: dict[str, object]) -> dict[str, object]:
     instance, state, surface = (tree.nodes[receipt[name]] for name in ('instance', 'state', 'surface'))
     controls = bpy.data.node_groups[receipt['controls']]
     verify_weather_controls(controls, receipt['weather_source'])
+    if 'endfield_material_variant' in bpy.context.scene:
+        from character_weather_panel import weather_groups
+        selected: set[bpy.types.NodeTree] = {
+            group for slot in source.material_slots if slot.material is not None
+            for group in weather_groups(slot.material) if group.get('endfield_weather_source') == controls.name
+        }
+        if len(selected) != 1:
+            raise AssertionError(f'Expected one filtered weather group on the fur source mesh: {source.name}, found={len(selected)}')
+        controls, = selected
     wet_audit = verify_fur_wet_before_snow(tree, receipt['wet_binding']) if version == 'EndfieldFurCurveWeather/2' else None
     if state.node_tree != controls or linked_source(instance.inputs['Snow Intensity']) != state.outputs['Native Snow Intensity']:
         raise AssertionError('Saved Fur Curves shared weather control tree differs or is disconnected')

@@ -235,6 +235,7 @@ def bind_standard_wet_surface(tree: bpy.types.ShaderNodeTree, wet_kernel: bpy.ty
     ports = read_weather_surface_ports(tree)
     instance, state = create_weather_instance(tree, wet_kernel, weather_state, projection, ports,
                                               'Compiled wet film before HGRP surface lighting')
+    tree.links.new(state.outputs['Artist Wetness'], instance.inputs['Artist Wetness'])
     for label, output in (('Rain Intensity', 'Native Rain Intensity'), ('Water Submersion', 'Native Water Submersion'), ('Global Wetness', 'Native Global Wetness')):
         tree.links.new(state.outputs[output], instance.inputs[label])
     if 'Native Time X' in instance.inputs:
@@ -243,7 +244,7 @@ def bind_standard_wet_surface(tree: bpy.types.ShaderNodeTree, wet_kernel: bpy.ty
     tree['wet_surface_binding'] = 'HGRPStandardWetSurface/1'
     layout(tree)
     return {'material': tree.name, 'family': tree['source_shader'], 'channels': rows,
-            'scope': 'Compiled Standard animated rain and wet film, before compiled snow and actual HGRP lighting'}
+            'scope': 'Standard wet film and independent artist wetness before snow and lighting'}
 
 
 def expose_skin_half_vector(instance: bpy.types.Node) -> bpy.types.NodeSocket:

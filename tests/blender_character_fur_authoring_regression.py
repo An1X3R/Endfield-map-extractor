@@ -12,8 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'src' / 'character_runtime'))
 
+from attach_character_weather_surface import linked_source
 from audit_built_character import object_value, string_value
 from character_fur_curve_weather import verify_fur_curve_snow
+from character_hair_fur_snow_profile import verify_profile_hair_fur_snow
 from character_windows_paths import extended_path
 
 
@@ -24,6 +26,31 @@ def main(build_receipt: Path, output: Path) -> None:
     entries = prepared['entries']
     if not isinstance(entries, list) or not entries:
         raise ValueError('Regression requires actual exported Fur weather entries')
+    profile = object_value(receipt['hair_fur_snow'], 'Hair/Fur weather')
+    verify_profile_hair_fur_snow(profile)
+    masks_checked: int = 0
+    for binding in profile['bindings']:
+        if binding['family'] != 'HGRP/CharacterNPR':
+            continue
+        group = bpy.data.node_groups[binding['group']]
+        snow = group.nodes[binding['instance']]
+        target = linked_source(snow.inputs['Metallic Gloss B']).node.inputs[0]
+        original_color = linked_source(target)
+        base, = (n for n in group.nodes if n.type == 'TEX_IMAGE' and n.get('source_slot') == '_BaseMap')
+        group.links.new(base.outputs['Color'], target)
+        try:
+            verify_profile_hair_fur_snow(profile)
+        except AssertionError as error:
+            if str(error) != 'Saved mapped Hair/Fur packed B mask differs':
+                raise
+        else:
+            raise AssertionError('Fur snow accepted the base texture as a packed mask')
+        finally:
+            group.links.new(original_color, target)
+        masks_checked += 1
+    if not masks_checked:
+        raise AssertionError('Regression requires a bound Fur mesh snow mask')
+    verify_profile_hair_fur_snow(profile)
     checked = 0
     for entry in entries:
         weather = object_value(object_value(entry, 'Fur entry')['curve_weather'], 'Fur weather')
@@ -53,6 +80,7 @@ def main(build_receipt: Path, output: Path) -> None:
             checked += 1
         tree.nodes.remove(wrong_source)
     output.write_text(json.dumps({'status': 'passed', 'disconnected_consumers_rejected': checked,
+                                  'incorrect_mesh_masks_rejected': masks_checked,
                                   'source_blend_saved': False}, indent=2), encoding='utf-8')
 
 

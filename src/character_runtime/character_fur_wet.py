@@ -7,7 +7,7 @@ import re
 import bpy
 
 from character_node_graph import color_mix, input_socket, math_node, node
-from character_weather_nodes import smoothstep
+from character_weather_nodes import artist_wet_film, smoothstep
 
 
 _SOURCE_FUR_SHADER = "HGRP/CharacterNPR _CHARACTER_FUR ForwardLit blob514"
@@ -31,7 +31,7 @@ def make_native_fur_wet(
     tree["source_shader"] = _SOURCE_FUR_SHADER
     tree["source_shader_sha256"] = source_shader_sha256.casefold()
     tree["source_formula"] = "Stage87 Fur blob514 lines 292961-292982: rain/submersion/global wet gate, dark mask, shaped wet response, roughness and FurTT"
-    tree["scope"] = "Source-backed local wet equations only; explicit host inputs; not native runtime state or Fur lighting reconstruction"
+    tree["scope"] = "Source wet equations with manual artist absorption and roughness; host lighting and explicit weather inputs"
     tree["insertion_order"] = "Fur wet outputs feed the existing Fur snow kernel inputs; snow outputs continue to the retained host surface ports."
 
     input_sockets = (
@@ -44,6 +44,7 @@ def make_native_fur_wet(
         ("Roughness", "NodeSocketFloat", 0.5, "Explicit pre-wet Fur roughness."),
         ("Metallic", "NodeSocketFloat", 0.0, "Explicit MetallicGlossMap.R equivalent."),
         ("Fur TT", "NodeSocketFloat", 0.0, "Explicit source _FurTTIntensity; diagnostic output only, no host consumer is claimed."),
+        ("Artist Wetness", "NodeSocketFloat", 0.0, "Manual wet film weighted by the user override."),
     )
     for name, socket_type, default_value, description in input_sockets:
         input_socket(tree, name, socket_type, default_value, description)
@@ -112,6 +113,10 @@ def make_native_fur_wet(
     roughness_factor = math_output("SUBTRACT", 1.0, dark_roughness, "1 - roughnessRamp * darkMask", _EQUATION_SECTION)
     wet_times_not_dark = math_output("MULTIPLY", wet_weight, not_dark, "wetWeight * (1-darkMask)", _EQUATION_SECTION)
     shaped = math_output("MULTIPLY", wet_times_not_dark, roughness_factor, "shaped weather response", _EQUATION_SECTION)
+    roughness_delta_base = math_output("MULTIPLY", 0.2, dark_mask, "0.2 * darkMask", _EQUATION_SECTION)
+    roughness_delta = math_output("MULTIPLY", roughness_delta_base, wet_weight, "roughness reduction amount", _EQUATION_SECTION)
+    shaped, roughness_delta, _ = artist_wet_film(
+        tree, group_input.outputs["Artist Wetness"], enabled, nonmetal, dark_mask, shaped, roughness_delta)
     half_factor = math_output("MULTIPLY", shaped, 0.5, "shaped response * 0.5", _EQUATION_SECTION)
     color_factor = math_output("SUBTRACT", 1.0, half_factor, "lerp(1,0.5,shaped response)", _EQUATION_SECTION)
     color_scale = node(tree, "ShaderNodeCombineColor", "RGB wet color scale", _EQUATION_SECTION)
@@ -124,9 +129,7 @@ def make_native_fur_wet(
     wet_shadow = color_mix(tree, "MULTIPLY", 1.0, shadow_color, color_scale.outputs["Color"], "source Shadow Color * wet color factor", _EQUATION_SECTION)
     wet_shadow.node["endfield_layout_section"] = _EQUATION_SECTION
 
-    roughness_delta_base = math_output("MULTIPLY", 0.2, dark_mask, "0.2 * darkMask", _EQUATION_SECTION)
-    roughness_delta = math_output("MULTIPLY", roughness_delta_base, wet_weight, "roughness reduction amount", _EQUATION_SECTION)
-    roughness_candidate = math_output("SUBTRACT", roughness, roughness_delta, "roughness - 0.2 * darkMask * wetWeight", _EQUATION_SECTION)
+    roughness_candidate = math_output("SUBTRACT", roughness, roughness_delta, "Roughness after combined film", _EQUATION_SECTION)
     roughness_floor = math_output("MINIMUM", 0.2, roughness, "min(0.2, roughness)", _EQUATION_SECTION)
     wet_roughness = math_output("MAXIMUM", roughness_candidate, roughness_floor, "max(roughness candidate, min(0.2, roughness))", _EQUATION_SECTION)
 

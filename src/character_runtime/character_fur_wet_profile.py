@@ -34,7 +34,8 @@ def attach_fur_wet_before_snow(tree: bpy.types.ShaderNodeTree,
         tree.links.new(source, wet.inputs[name])
     controls = {'Rain Intensity': 'Native Rain Intensity',
                 'Water Submersion': 'Native Water Submersion',
-                'Global Wetness': 'Native Global Wetness'}
+                'Global Wetness': 'Native Global Wetness',
+                'Artist Wetness': 'Artist Wetness'}
     for name, output in controls.items():
         tree.links.new(state.outputs[output], wet.inputs[name])
     for name, value in values.items():

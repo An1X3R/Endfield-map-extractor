@@ -105,7 +105,7 @@ internal static class Program
         Logger.Default = logger;
         Logger.Flags = LoggerEvent.Warning | LoggerEvent.Error;
         Logger.Silent = false;
-        var parsedTypes = new[] { ClassIDType.AssetBundle, ClassIDType.GameObject, ClassIDType.Transform, ClassIDType.MeshFilter, ClassIDType.MeshRenderer, ClassIDType.SkinnedMeshRenderer, ClassIDType.Mesh, ClassIDType.Material, ClassIDType.Shader };
+        var parsedTypes = new[] { ClassIDType.AssetBundle, ClassIDType.GameObject, ClassIDType.Transform, ClassIDType.MeshFilter, ClassIDType.MeshRenderer, ClassIDType.SkinnedMeshRenderer, ClassIDType.Mesh, ClassIDType.Material };
         TypeFlags.SetTypes(parsedTypes.ToDictionary(type => type, type => (true, false)));
         var manager = new AssetsManager
         {
@@ -123,8 +123,8 @@ internal static class Program
             var renderers = WalkTransforms(root).Select(transform => Require(transform.m_GameObject, "hierarchy GameObject")).SelectMany(Renderers).ToArray();
             var requested = request.Meshes.Select(target => LoadRequestedMesh(renderers, target)).ToArray();
             ValidateShaderAssignments(requested, request.Shader);
-            var shader = manager.assetsFileList.SelectMany(file => file.Objects.OfType<Shader>())
-                .SingleOrDefault(value => Identity(value) == request.Shader)
+            var shader = manager.assetsFileList.SelectMany(file => file.Objects)
+                .SingleOrDefault(value => value.type == ClassIDType.Shader && Identity(value) == request.Shader)
                 ?? throw new InvalidDataException($"Requested shader identity is not loaded: {request.Shader.Source}:{request.Shader.PathId}.");
             var shaderRecord = AuditShader(shader, request);
 
@@ -183,8 +183,6 @@ internal static class Program
         var renderer = matches[0];
         var mesh = RendererMesh(renderer);
         if (Identity(mesh) != target.Mesh) throw new InvalidDataException($"Requested mesh does not match the renderer's live mesh pointer: expected={Key(target.Mesh)}, actual={Key(Identity(mesh))}.");
-        if (renderer.m_Materials.All(pointer => pointer.m_PathID == 0 || !pointer.TryGet<Material>(out var material) || !material.m_Shader.TryGet<Shader>(out _)))
-            throw new InvalidDataException($"Renderer {Key(target.Renderer)} has no resolved shader material.");
         return (renderer, mesh);
     }
 
@@ -194,15 +192,38 @@ internal static class Program
         {
             var shaderIdentities = entry.Renderer.m_Materials.Where(pointer => pointer.m_PathID != 0)
                 .Select(pointer => Require(pointer, "renderer material"))
-                .Select(material => Require(material.m_Shader, "material shader"))
+                .Select(material => material.m_Shader.TryGet<AssetObject>(out var shader) && shader.type == ClassIDType.Shader
+                    ? shader : throw new InvalidDataException($"Material {Key(Identity(material))} has an unresolved Shader."))
                 .Select(Identity).ToArray();
             if (!shaderIdentities.Contains(shaderIdentity)) throw new InvalidDataException($"Requested shader {Key(shaderIdentity)} is not assigned to renderer {Key(Identity(entry.Renderer))}.");
         }
     }
 
-    private static ShaderRecord AuditShader(Shader shader, ChannelRequest request)
+    private static ShaderRecord AuditShader(AssetObject shader, ChannelRequest request)
     {
-        var parsed = shader.m_ParsedForm ?? throw new InvalidDataException($"Shader has no parsed form: {Key(Identity(shader))}.");
+        var fields = shader.serializedType.m_Type.m_Nodes.Where(node => node.m_Level == 1).Take(4).Select(node => node.m_Name);
+        SerializedShader parsed;
+        int blobCount;
+        bool useExternalBlobs;
+        if (fields.SequenceEqual(new[] { "m_Name", "m_ParsedForm", "m_EnableShaderLODStreaming", "subShaderBlobs" }))
+        {
+            // Bind channels live in the parsed pass, before the platform-specific program payload.
+            var reader = shader.reader;
+            reader.Reset();
+            reader.ReadAlignedString();
+            parsed = new SerializedShader(reader);
+            reader.ReadBoolean();
+            reader.AlignStream();
+            blobCount = reader.ReadInt32Count(fieldName: "numSubShaderBlobs");
+            useExternalBlobs = false; // This layout has no m_UseExternalBlobs field.
+        }
+        else
+        {
+            var typed = new Shader(shader.reader);
+            parsed = typed.m_ParsedForm ?? throw new InvalidDataException($"Shader has no parsed form: {Key(Identity(shader))}.");
+            blobCount = typed.subShaderBlobs?.Count ?? 0;
+            useExternalBlobs = typed.m_UseExternalBlobs;
+        }
         if (request.SubShaderIndex < 0 || request.SubShaderIndex >= parsed.m_SubShaders.Count) throw new InvalidDataException($"Shader subshader index is out of range: {request.SubShaderIndex}/{parsed.m_SubShaders.Count}.");
         var passes = parsed.m_SubShaders[request.SubShaderIndex].m_Passes;
         if (request.PassIndex < 0 || request.PassIndex >= passes.Count) throw new InvalidDataException($"Shader pass index is out of range: {request.PassIndex}/{passes.Count}.");
@@ -223,7 +244,7 @@ internal static class Program
             : actualAtIndex == request.VertexProgramBlobIndex
                 ? "Requested subprogram index resolves to the expected program blob."
                 : "Requested shader sidecar subprogram/blob identity does not match the parsed serialized pass records.";
-        return new ShaderRecord(Identity(shader), shader.Name, request.SubShaderIndex, request.PassIndex, pass.m_ProgramMask, pass.progVertex != null, request.VertexSubProgramIndex, request.VertexProgramBlobIndex, actualAtIndex.HasValue, actualAtIndex, programs.Select((program, index) => (program, index)).Where(pair => pair.program.m_BlobIndex == request.VertexProgramBlobIndex).Select(pair => pair.index).ToArray(), shader.m_UseExternalBlobs, shader.subShaderBlobs?.Count ?? 0, records, bindingStatus);
+        return new ShaderRecord(Identity(shader), parsed.m_Name, request.SubShaderIndex, request.PassIndex, pass.m_ProgramMask, pass.progVertex != null, request.VertexSubProgramIndex, request.VertexProgramBlobIndex, actualAtIndex.HasValue, actualAtIndex, programs.Select((program, index) => (program, index)).Where(pair => pair.program.m_BlobIndex == request.VertexProgramBlobIndex).Select(pair => pair.index).ToArray(), useExternalBlobs, blobCount, records, bindingStatus);
     }
 
     private static MeshChannelRecord WriteMesh(Mesh mesh, ObjectIdentity identity, string outputPath)

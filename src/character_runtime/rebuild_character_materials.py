@@ -534,6 +534,8 @@ def fur_surface_coordinates(tree: bpy.types.ShaderNodeTree, source: MaterialSour
         return
     if source_float(source, "_UseBumpMap") == 0.0:
         return
+    if "_BumpMap" not in samples and source.null_texture_defaults.get("_BumpMap") == "bump":
+        return  # The shader's flat normal is constant in UV space.
     if "_BaseMap" not in samples or "_BumpMap" not in samples:
         raise ValueError(f"Enabled Fur normal mapping requires BaseMap and BumpMap: {source.identity}")
     base, bump = samples["_BaseMap"], samples["_BumpMap"]

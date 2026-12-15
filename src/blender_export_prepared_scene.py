@@ -26,6 +26,7 @@ from endfield_scene_export_plan import load_scene_export_plan, PlanInstance
 from endfield_scene_dynamic_geometry_plan import DynamicGeometryRow
 from endfield_scene_prefab_geometry_plan import PrefabGeometryRow
 from endfield_scene_mesh_uv_contract import required_uv_channels
+from blender_scene_affine import assign_scene_world_matrix
 
 TERRAIN_SAMPLER_BUDGET = 24
 EFFECT_SNAPSHOT_AGE_SECONDS = 2.1
@@ -472,7 +473,7 @@ def build_instances(
     # Reserve names in source order without growing the view layer during imports and joins.
     for obj, matrix in placements:
         collection.objects.link(obj)
-        obj.matrix_world = matrix
+        assign_scene_world_matrix(obj, matrix, collection)
     return skipped
 
 
@@ -667,7 +668,8 @@ def _build_prepared_scene() -> None:
     scene.collection.children.link(surface_collection)
     build_instances(plan.get("surface_effect_instances", []), surface_collection, materials, textures)
     for obj in surface_collection.objects:
-        obj["endfield_fx_surface_source_json"] = obj["endfield_static_source_json"]
+        if obj.type == "MESH":
+            obj["endfield_fx_surface_source_json"] = obj["endfield_static_source_json"]
     effects = build_effect_previews(plan, materials, textures)
     fog_depth = None
     if "fog_depth" in plan:

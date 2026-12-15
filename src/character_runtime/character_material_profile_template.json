@@ -150,6 +150,35 @@
           "_SPECULAR_LINE",
           "_SPECULAR_NORMALMAP",
           "_SPEC_RAMP_ON"
+        ],
+        [
+          "_DRAW_UNDER_BROW",
+          "_METALLICSPECGLOSSMAP",
+          "_NORMALMAP",
+          "_OUTLINE_MASK",
+          "_SPECULAR_LINE",
+          "_SPECULAR_NORMALMAP",
+          "_SPEC_RAMP_ON"
+        ],
+        [
+          "_ALPHABLEND_ON",
+          "_ALPHATEST_ON",
+          "_DIFF_RAMP_ON",
+          "_METALLICSPECGLOSSMAP",
+          "_NORMALMAP",
+          "_SPECULAR_LINE",
+          "_SPECULAR_NORMALMAP",
+          "_SPEC_RAMP_ON",
+          "_STROKE_ON"
+        ],
+        [
+          "_ALPHABLEND_ON",
+          "_METALLICSPECGLOSSMAP",
+          "_NORMALMAP",
+          "_OUTLINE_MASK",
+          "_SPECULAR_LINE",
+          "_SPECULAR_NORMALMAP",
+          "_SPEC_RAMP_ON"
         ]
       ],
       "source_scope": "Current exact material keywords; snow core from same Shader ForwardLit core permutation. Complete native runtime permutation and draw-under-brow/outline composition are not established."
@@ -162,9 +191,25 @@
           "_DIFF_RAMP_ON",
           "_METALLICSPECGLOSSMAP",
           "_NORMALMAP"
+        ],
+        [
+          "_ALPHABLEND_ON",
+          "_CHARACTER_FUR",
+          "_DIFF_RAMP_ON",
+          "_NORMALMAP",
+          "_OUTLINE_MASK",
+          "_SPEC_RAMP_ON"
+        ],
+        [
+          "_ALPHABLEND_ON",
+          "_ALPHATEST_ON",
+          "_CHARACTER_FUR",
+          "_DIFF_RAMP_ON",
+          "_NORMALMAP",
+          "_SPEC_RAMP_ON"
         ]
       ],
-      "source_scope": "Exact compiled _CHARACTER_FUR ForwardLit blob514 snow; retained host PBR/artist diffuse lighting, not a reconstructed native Fur light loop."
+      "source_scope": "Shared _CHARACTER_FUR ForwardLit blob514 snow core with retained host lighting. Specular ramp variants reuse the mapped weather core and source masks as an offline approximation."
     },
     "orientation": 0.0,
     "tiling": 1.0,

@@ -1,0 +1,37 @@
+--- a/AnimeStudio.Utility/ModelConverter.cs
++++ b/AnimeStudio.Utility/ModelConverter.cs
+@@ -1131,6 +1131,13 @@
+                 var path = avatar.FindBonePath(id);
+                 skeletonPaths.Add(path);
+             }
++            var hierarchyRoot = RootFrame;
++            if (RootFrame.Count == 1 && RootFrame[0].Name == RootFrame.Name &&
++                !skeletonPaths.Contains(RootFrame.Name) &&
++                skeletonPaths.Skip(1).Any(path => !string.IsNullOrEmpty(path) && RootFrame[0].FindRelativeFrameWithPath(path) != null))
++            {
++                hierarchyRoot = RootFrame[0];
++            }
+             // 2. Restore the original transform hierarchy
+             // Prerequisite: skeletonPaths follow pre-order traversal
+             for (var i = 1; i < skeletonPaths.Count; i++) // start from 1, skip the root transform because it will always be there.
+@@ -1142,17 +1149,17 @@
+                 if (strs.Length == 1)
+                 {
+                     transformName = path;
+-                    parentFrame = RootFrame;
++                    parentFrame = hierarchyRoot;
+                 }
+                 else
+                 {
+                     transformName = strs.Last();
+                     var parentFramePath = path.Substring(0, path.LastIndexOf('/'));
+-                    parentFrame = RootFrame.FindRelativeFrameWithPath(parentFramePath);
++                    parentFrame = hierarchyRoot.FindRelativeFrameWithPath(parentFramePath);
+                 }
+                 var skeletonPose = avatar.m_Avatar.m_DefaultPose;
+                 var xform = skeletonPose.m_X[i];
+-                var frame = RootFrame.FindRelativeFrameWithPath(path);
++                var frame = hierarchyRoot.FindRelativeFrameWithPath(path);
+                 if (frame != null)
+                 {
+                     SetFrame(frame, xform.t, xform.q, xform.s);

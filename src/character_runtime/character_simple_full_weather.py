@@ -65,6 +65,7 @@ def filtered_weather_controls(source: bpy.types.ShaderNodeTree, options: FullWea
     tree.name = 'EF Compact Full Weather / ' + source.name
     tree.use_fake_user = False
     tree['endfield_simple_full_weather_controls'] = True
+    tree['endfield_weather_source'] = source.name
     tree['selected_effects'] = ','.join(options.effects)
     tree['endfield_weather_selected_effects'] = json.dumps(options.effects)
     zero = node(tree, 'ShaderNodeValue', 'Disabled weather channels', 'Selected weather controls')
@@ -83,6 +84,21 @@ def filtered_weather_controls(source: bpy.types.ShaderNodeTree, options: FullWea
                 tree.links.new(zero.outputs[0], link.to_socket)
             tree.nodes.remove(item)
     return tree
+
+
+def bind_curve_weather(scene: bpy.types.Scene, replacements: dict[int, bpy.types.ShaderNodeTree]) -> None:
+    """Share the mesh selection with the separate surface material of each fur layer."""
+    for obj in scene.objects:
+        if obj.type != 'CURVES' or not obj.get('fur_curve_weather'):
+            continue
+        for slot in obj.material_slots:
+            if slot.material is None or not slot.material.use_nodes:
+                continue
+            for item in slot.material.node_tree.nodes:
+                if item.type == 'GROUP' and item.node_tree is not None:
+                    selected: bpy.types.ShaderNodeTree | None = replacements.get(item.node_tree.as_pointer())
+                    if selected is not None:
+                        item.node_tree = selected
 
 
 def _weather_source(surface: SimpleMaterialSurface) -> bpy.types.Node:
@@ -171,6 +187,7 @@ def apply_full_weather_to_simple_materials(scene: bpy.types.Scene, options: Full
     rows = tuple(_apply_surface(surface, options, control_map) for surface in surfaces)
     if not any(row.status == 'native_surface_equations_connected' for row in rows):
         raise NotImplementedError('The retained scene has no bound native weather surface equations for compact shading')
+    bind_curve_weather(scene, control_map)
     return FullWeatherReport('EndfieldCompactNativeWeatherSurfaceBridge/1', options.effects, rows,
         tuple(sorted(tree.name for tree in control_map.values())), (
             'Original native pre-lighting color/scalar/normal equations are retained; their kernels remain computationally heavy.',

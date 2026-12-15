@@ -11,6 +11,7 @@ import shutil
 from endfield_character_runtime import read_character_tools
 from endfield_character_tools import CharacterToolsError, _object, _relative
 from endfield_scene_tool_bundle import export_scene_tool_bundle
+from tool_bundle_policy import is_runtime_bundle_file
 
 
 @dataclass(frozen=True)
@@ -24,14 +25,16 @@ def export_character_tool_bundle(receipt: Path, destination: Path) -> Path:
     read_character_tools(receipt)
     document = _object(json.loads(receipt.read_text(encoding="utf-8")), "character receipt")
     files = _object(document.get("files"), "character runtime files")
+    runtime_files = {relative: value for relative, value in files.items() if is_runtime_bundle_file(relative)}
     if destination.exists():
         raise FileExistsError(f"Tool bundle destination already exists: {destination}")
     source = receipt.resolve().parent
-    for relative in files:
+    for relative in runtime_files:
         original = _relative(source, relative, "runtime file")
         target = _relative(destination, relative, "bundle file")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(original, target)
+    document["files"] = runtime_files
     output = destination / "character_tools.json"
     output.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     read_character_tools(output)

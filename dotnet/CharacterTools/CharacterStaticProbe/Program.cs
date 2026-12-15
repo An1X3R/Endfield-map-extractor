@@ -507,6 +507,14 @@ internal static class Program
         var segments = avatarTosPath.Split('/');
         if (segments.Any(string.IsNullOrWhiteSpace)) throw new InvalidDataException($"Avatar m_TOS path contains an empty segment: avatar={avatar.Source}/{avatar.PathId}, slot={slot}, skeleton_id={skeletonId}, path={avatarTosPath}.");
         var current = animatorRoot;
+        // Some prefab instances wrap the authored hierarchy in a single identically named Transform.
+        if (current.m_Children.Count == 1)
+        {
+            var child = Require(current.m_Children[0], "Avatar prefab instance Transform");
+            var childName = Require(child.m_GameObject, "Avatar prefab instance GameObject").m_Name;
+            if (childName == Require(current.m_GameObject, "Animator root GameObject").m_Name && childName != segments[0])
+                current = child;
+        }
         foreach (var segment in segments)
         {
             var children = current.m_Children.Select(child => Require(child, "Avatar TOS child Transform"))

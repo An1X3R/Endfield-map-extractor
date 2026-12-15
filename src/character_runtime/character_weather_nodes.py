@@ -117,6 +117,12 @@ def make_weather_controls(uniforms: WeatherUniforms, override: WeatherOverride, 
     for name, socket in (("Wetness", wetness), ("Height Mask", mask.outputs["Result"]), ("Effect W - Unconsumed", effects[3]), ("Native Rain Plus Wetness", native_rain_wetness), ("Native Snow Intensity", effects[3]), ("Native Rain Intensity", effects[0]), ("Native Water Submersion", water_coverage), ("Native Global Wetness", effects[2]), ("Native Water Intensity", effects[1]), ("Native Water Height", water)):
         tree.interface.new_socket(name=name, in_out="OUTPUT", socket_type="NodeSocketFloat")
         tree.links.new(socket, output.inputs[name])
+    # Keep decoded per-draw wetness and the water-height mask independent of the artist film.
+    artist: bpy.types.NodeSocket = math_node(tree, "MULTIPLY", controls["User Effect Z"],
+        controls["User Override Weight"], "Manual wetness contribution", "Weather Equations")
+    artist.node.use_clamp = True
+    tree.interface.new_socket(name="Artist Wetness", in_out="OUTPUT", socket_type="NodeSocketFloat")
+    tree.links.new(artist, output.inputs["Artist Wetness"])
     layout(tree)
     return tree
 
@@ -452,6 +458,26 @@ def make_native_standard_snow(image: bpy.types.Image, source_shader_sha256: str,
     return tree
 
 
+def artist_wet_film(
+    tree: bpy.types.ShaderNodeTree, amount: bpy.types.NodeSocket, enabled: bpy.types.NodeSocket,
+    nonmetal: bpy.types.NodeSocket, dark: bpy.types.NodeSocket, source_tint: bpy.types.NodeSocket,
+    source_reduction: bpy.types.NodeSocket,
+) -> tuple[bpy.types.NodeSocket, bpy.types.NodeSocket, bpy.types.NodeSocket]:
+    """Combine manual dampness with source color and roughness responses before snow."""
+    section: str = "Artist Wet Film"
+    mask: bpy.types.NodeSocket = math_node(tree, "MULTIPLY", enabled, nonmetal, "Weather-enabled dielectric", section)
+    film: bpy.types.NodeSocket = math_node(tree, "MULTIPLY", amount, mask, "Manual surface film", section)
+    film.node.use_clamp = True
+    # Halve the absorption on dark fibers and keep the stronger response instead of stacking films.
+    attenuation: bpy.types.NodeSocket = math_node(tree, "MULTIPLY", dark, .5, "Dark absorption attenuation", section)
+    strength: bpy.types.NodeSocket = math_node(tree, "SUBTRACT", 1., attenuation, "Manual absorption strength", section)
+    tint: bpy.types.NodeSocket = math_node(tree, "MULTIPLY", film, strength, "Manual darkening weight", section)
+    reduction: bpy.types.NodeSocket = math_node(tree, "MULTIPLY", film, .2, "Manual roughness reduction", section)
+    return (math_node(tree, "MAXIMUM", source_tint, tint, "Combined darkening weight", section),
+            math_node(tree, "MAXIMUM", source_reduction, reduction, "Combined roughness reduction", section),
+            film)
+
+
 def make_native_standard_wet_film(image: bpy.types.Image, source_shader_sha256: str, layout: Callable[[bpy.types.NodeTree], None]) -> bpy.types.ShaderNodeTree:
     """Port Standard static wet-film response with explicitly zero droplet terms.
 
@@ -462,8 +488,8 @@ def make_native_standard_wet_film(image: bpy.types.Image, source_shader_sha256: 
     tree = make_native_standard_snow(image, source_shader_sha256, layout)
     tree.name = "EF Native Standard Wet Film - Partial Compiled Equations"
     tree["source_formula"] = "Current HGRP/CharacterNPR no-FUR ForwardLit 1385-1403,1580-1588; zero droplet coverage; t44 CharacterRainEffectTex alpha"
-    tree["scope"] = "Static wet-film color/roughness only; no procedural droplets/streak or their normal/specular terms; vertex projection remains caller-owned"
-    for name in ("Rain Intensity", "Water Submersion", "Global Wetness"):
+    tree["scope"] = "Source static wet film plus independent artist absorption and roughness; no procedural droplets or streaks"
+    for name in ("Rain Intensity", "Water Submersion", "Global Wetness", "Artist Wetness"):
         socket = tree.interface.new_socket(name=name,in_out="INPUT",socket_type="NodeSocketFloat"); socket.default_value=0.0
     entry = equation_node(tree,"Explicit source varyings and state")
     alpha = equation_node(tree,"Standard native snow alpha").outputs[0]
@@ -486,8 +512,12 @@ def make_native_standard_wet_film(image: bpy.types.Image, source_shader_sha256: 
     film=math_node(tree,"MULTIPLY",math_node(tree,"MAXIMUM",candidates[0],candidates[1],"Wet-film max response","Native Wet Film Equations"),enabled,"Wet-film gated response","Native Wet Film Equations")
     dark_weight=math_node(tree,"MULTIPLY",film,math_node(tree,"SUBTRACT",1.0,dark,"Wet-film bright material","Native Wet Film Equations"),"Wet-film bright response","Native Wet Film Equations")
     dark_weight=math_node(tree,"MULTIPLY",dark_weight,math_node(tree,"SUBTRACT",1.0,smooth_dark,"Wet-film smooth dark complement","Native Wet Film Equations"),"Wet-film darkening weight","Native Wet Film Equations")
+    rough_weight: bpy.types.NodeSocket = math_node(tree, "MULTIPLY", dark, film, "Wet-film dark roughness weight", "Native Wet Film Equations")
+    reduction: bpy.types.NodeSocket = math_node(tree, "MULTIPLY", .20000000298023224, rough_weight, "Wet-film roughness reduction", "Native Wet Film Equations")
+    dark_weight, reduction, manual_film = artist_wet_film(tree, entry.outputs["Artist Wetness"], enabled, nonmetal, dark, dark_weight, reduction)
+    film = math_node(tree, "MAXIMUM", film, manual_film, "Combined film coverage", "Artist Wet Film")
     color_scale=scalar_mix(tree,dark_weight,1.0,.5,"Native wet-film color scale")
-    reduced=math_node(tree,"SUBTRACT",entry.outputs["Roughness"],math_node(tree,"MULTIPLY",.20000000298023224,math_node(tree,"MULTIPLY",dark,film,"Wet-film dark roughness weight","Native Wet Film Equations"),"Wet-film roughness reduction","Native Wet Film Equations"),"Wet-film reduced roughness","Native Wet Film Equations")
+    reduced=math_node(tree,"SUBTRACT",entry.outputs["Roughness"],reduction,"Wet-film reduced roughness","Native Wet Film Equations")
     roughness=math_node(tree,"MAXIMUM",reduced,math_node(tree,"MINIMUM",.20000000298023224,entry.outputs["Roughness"],"Wet-film roughness floor","Native Wet Film Equations"),"Native wet-film roughness","Native Wet Film Equations")
     output=equation_node(tree,"Native snow material channels")
     for name in ("Albedo","Shadow Color"):

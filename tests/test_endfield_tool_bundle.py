@@ -61,6 +61,7 @@ class ToolBundleIntegrationTests(unittest.TestCase):
             self.assertFalse((destination / "character" / "runtime.json").exists())
             self.assertFalse((destination / "character" / "fur_curves_settings.json").exists())
             self.assertFalse((destination / "character" / "state").exists())
+            self.assertFalse(any(destination.rglob("*.pdb")))
             tools = read_tool_bundle(destination)
             files = read_character_tools(tools.character_receipt)
             self.assertTrue(all(path.is_relative_to(destination) for path in files.values()))

@@ -9,6 +9,7 @@ import shutil
 
 from endfield_scene_helpers import load_cached_scene_helper_report, verified_helpers
 from endfield_scene_material_contract import require_object
+from tool_bundle_policy import is_runtime_bundle_file
 
 
 REPORT_FIELDS = ("format", "status", "sourceIdentity", "completedAt", "commit", "sdk", "patches", "upstreamFiles")
@@ -34,6 +35,8 @@ def _copy_helper(executable: Path, source_output: Mapping[str, object],
         source_path = Path(str(row["path"]))
         source_path = (source_path if source_path.is_absolute() else executable.parent / source_path).resolve()
         relative_path = source_path.relative_to(executable.parent).as_posix()
+        if not is_runtime_bundle_file(relative_path):
+            continue
         target = destination / relative_path
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source_path, target)

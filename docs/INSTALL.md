@@ -2,7 +2,7 @@
 
 ## 普通用户：预编译发行包
 
-从 [GitHub Releases](https://github.com/An1X3R/Endfield-map-extractor/releases/latest) 下载 `Endfield-Extractor-v3.85-windows-x64.zip`，完整解压到可写目录。请保留 `.tools` 文件夹；GitHub 自动生成的 Source code ZIP 不包含它。
+从 [GitHub Releases](https://github.com/An1X3R/Endfield-map-extractor/releases/latest) 下载 `Endfield-Extractor-v3.9-windows-x64.zip`，完整解压到可写目录。请保留 `.tools` 文件夹；GitHub 自动生成的 Source code ZIP 不包含它。
 
 需要 Windows x64、CPython 3.11–3.14、Node.js/npm、.NET 9 x64 运行时和 Blender 4.4+（已验证 4.4.3）。读取工具已预编译，不需要 Git 或 .NET SDK。工具运行依赖以随包回执校验。
 
@@ -27,6 +27,8 @@ powershell -ExecutionPolicy Bypass -File .\launch_extractor.ps1
 ## 升级与旧缓存
 
 建议解压新版到独立目录，完成新版环境准备，再选择原游戏、缓存和输出目录。不要直接删除旧缓存，也不要把旧版 `.tools` 覆盖到新版；工具升级会核对来源与工具身份，复用有效数据。
+
+v3.9 更新了角色读取器。请安装完整发行包并按提示刷新角色数据。源码安装者需按下文重新构建角色工具。角色天气和场景变换修复在重新导出后生效，已有 `.blend` 不会自动更新，无需清空缓存。Blender 插件仍为 0.1.9。
 
 v3.85 会读取游戏已经安装的热更新资源。升级后按提示刷新角色数据准备即可，无需手动复制游戏文件或删除全部缓存；已有角色 `.blend` 不会自动修正，需重新导出。满潜附属特效仍有静态近似与未支持项。
 
