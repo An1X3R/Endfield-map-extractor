@@ -166,6 +166,21 @@ diff --git a/AnimeStudio/Crypto/VFSUtils.cs b/AnimeStudio/Crypto/VFSUtils.cs
  
              for (int i = 0; i < nodesCount; i++)
              {
+diff --git a/AnimeStudio/FileReader.cs b/AnimeStudio/FileReader.cs
+--- a/AnimeStudio/FileReader.cs
++++ b/AnimeStudio/FileReader.cs
+@@ -30,7 +30,10 @@
+         {
+             FullPath = Path.GetFullPath(path);
+             FileName = Path.GetFileName(path);
+-            FileType = CheckFileType();
++            // A VFS resource sidecar has no serialized header to probe.
++            FileType = stream is VFSFile.CatalogStream && FileName.EndsWith(".resS", StringComparison.OrdinalIgnoreCase)
++                ? FileType.ResourceFile
++                : CheckFileType();
+             Logger.Verbose($"File {path} type is {FileType}");
+         }
+ 
 diff --git a/AnimeStudio/VFSFile.cs b/AnimeStudio/VFSFile.cs
 --- a/AnimeStudio/VFSFile.cs
 +++ b/AnimeStudio/VFSFile.cs
@@ -206,7 +221,7 @@ diff --git a/AnimeStudio/VFSFile.cs b/AnimeStudio/VFSFile.cs
 +        }
 +
 +        // The index can read the CAB header and AssetBundle without touching opaque sprite data.
-+        private sealed class CatalogStream(Stream source, long offset,
++        internal sealed class CatalogStream(Stream source, long offset,
 +            List<(long Start, long End)> unavailable, string name) : Stream
 +        {
 +            public override bool CanRead => source.CanRead;

@@ -10,7 +10,7 @@
     {
       "role": "required_core",
       "path": "patches/animestudio-endfield-core.patch",
-      "sha256": "CC6602FCC438EE05739D6CDE3E05D271103CD81864F4B20481C46773D60A8193"
+      "sha256": "5EB651665A6FB53245EA63FA3B231602BD459B0C0F5159A90DD9DC2D9A312BC9"
     },
     {
       "role": "optional_shader_diagnostics",
