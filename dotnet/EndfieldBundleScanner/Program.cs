@@ -175,6 +175,8 @@ internal static class Program
                     try
                     {
                         LoadFileMethod.Invoke(manager, new object[] { reader });
+                        if (logger.ErrorCount != 0)
+                            throw new InvalidDataException($"Cannot load {logicalName}: {logger.LastError}");
                         loadedCount++;
                     }
                     finally
@@ -214,7 +216,7 @@ internal static class Program
                         telemetry.AddPhaseDuration("object_parse", Stopwatch.GetElapsedTime(started));
                     }
                     if (logger.ErrorCount != 0)
-                        throw new InvalidDataException($"AnimeStudio logged {logger.ErrorCount} object errors while parsing {logicalName}");
+                        throw new InvalidDataException($"Cannot parse {logicalName} ({logger.ErrorCount} errors): {logger.LastError}");
                     if (options.AssetBundleTails || options.StreamedScenesOnly ||
                         options.HashContainerAudit)
                     {
@@ -536,10 +538,14 @@ internal static class Program
     private sealed class QuietLogger : ILogger
     {
         public int ErrorCount { get; set; }
+        public string LastError { get; private set; } = string.Empty;
         public void Log(LoggerEvent loggerEvent, string message)
         {
             if (loggerEvent == LoggerEvent.Error)
+            {
+                LastError = message;
                 ErrorCount++;
+            }
         }
     }
 

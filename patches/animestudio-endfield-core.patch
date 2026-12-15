@@ -127,3 +127,117 @@ diff --git a/AnimeStudio/AnimeStudio.csproj b/AnimeStudio/AnimeStudio.csproj
  		<PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
  		<PackageReference Include="ZstdSharp.Port" Version="0.8.6" />
  		<PackageReference Include="SixLabors.ImageSharp.Drawing" Version="2.1.7" />
+diff --git a/AnimeStudio/Crypto/VFSUtils.cs b/AnimeStudio/Crypto/VFSUtils.cs
+--- a/AnimeStudio/Crypto/VFSUtils.cs
++++ b/AnimeStudio/Crypto/VFSUtils.cs
+@@ -166,6 +166,9 @@
+ 
+             List<BundleFile.StorageBlock> blocks = new();
+ 
++            if (blocksCount > reader.Remaining / 10)
++                throw new System.IO.InvalidDataException($"Invalid VFS blocksCount={blocksCount}, remaining={reader.Remaining}.");
++
+             for (int i = 0; i < blocksCount; i++)
+             {
+                 ushort a = 0, b = 0, c = 0, d = 0, encFlags = 0;
+@@ -218,6 +221,15 @@
+                         break;
+                 }
+ 
++                if (game == GameType.ArknightsEndfield && flags == VFSFile.ExtendedBlock)
++                {
++                    // Extended blocks carry an extra word before the next record.
++                    long required = sizeof(uint) + (blocksCount - i - 1) * 10L + sizeof(uint);
++                    if (reader.Remaining < required)
++                        throw new System.IO.InvalidDataException($"Truncated VFS extension at block {i}, remaining={reader.Remaining}.");
++                    reader.ReadUInt32();
++                }
++
+                 blocks.Add(new BundleFile.StorageBlock
+                 {
+                     flags = (StorageBlockFlags)flags,
+@@ -265,6 +277,9 @@
+             Logger.Verbose($"Nodes Count: {nodesCount}");
+ 
+             List<BundleFile.Node> nodes = new();
++
++            if (nodesCount > reader.Remaining / 21)
++                throw new System.IO.InvalidDataException($"Invalid VFS nodesCount={nodesCount}, remaining={reader.Remaining}.");
+ 
+             for (int i = 0; i < nodesCount; i++)
+             {
+diff --git a/AnimeStudio/VFSFile.cs b/AnimeStudio/VFSFile.cs
+--- a/AnimeStudio/VFSFile.cs
++++ b/AnimeStudio/VFSFile.cs
+@@ -10,6 +10,8 @@
+ {
+     public class VFSFile
+     {
++        internal const ushort ExtendedBlock = 0x85;
++        private List<(long Start, long End)> unavailable;
+         private List<BundleFile.StorageBlock> m_BlocksInfo;
+         private List<BundleFile.Node> m_DirectoryInfo;
+ 
+@@ -143,6 +145,17 @@
+                         var size = (int)blockInfo.uncompressedSize;
+                         var buffer = reader.ReadBytes(size);
+                         blocksStream.Write(buffer);
++                        break;
++                    case ExtendedBlock when game == GameType.ArknightsEndfield:
++                        // Keep original offsets for the catalog. Never decode these as ordinary type 5.
++                        if (blockInfo.compressedSize > reader.Remaining)
++                            throw new InvalidDataException($"Truncated extended block at {reader.Position}, size={blockInfo.compressedSize}.");
++                        reader.Position += blockInfo.compressedSize;
++                        long end = checked(blocksStream.Position + blockInfo.uncompressedSize);
++                        unavailable ??= new();
++                        unavailable.Add((blocksStream.Position, end));
++                        blocksStream.SetLength(end);
++                        blocksStream.Position = end;
+                         break;
+                     case 5:
+                         var compressedSize = (int)blockInfo.compressedSize;
+@@ -208,6 +221,44 @@
+                 blocksStream.Position = node.offset;
+                 blocksStream.CopyTo(file.stream, node.size);
+                 file.stream.Position = 0;
++                if (unavailable != null)
++                    file.stream = new CatalogStream(file.stream, node.offset, unavailable, file.fileName);
++            }
++        }
++
++        // The index can read the CAB header and AssetBundle without touching opaque sprite data.
++        private sealed class CatalogStream(Stream source, long offset,
++            List<(long Start, long End)> unavailable, string name) : Stream
++        {
++            public override bool CanRead => source.CanRead;
++            public override bool CanSeek => source.CanSeek;
++            public override bool CanWrite => false;
++            public override long Length => source.Length;
++            public override long Position { get => source.Position; set => source.Position = value; }
++            public override long Seek(long delta, SeekOrigin origin) => source.Seek(delta, origin);
++            public override void Flush() => source.Flush();
++            public override void SetLength(long value) => throw new NotSupportedException();
++            public override void Write(byte[] buffer, int index, int count) => throw new NotSupportedException();
++            public override int Read(byte[] buffer, int index, int count) => Read(buffer.AsSpan(index, count));
++
++            public override int Read(Span<byte> buffer)
++            {
++                if (buffer.IsEmpty || Position >= Length)
++                    return 0;
++                long start = checked(offset + Position);
++                long end = checked(start + Math.Min(Length - Position, buffer.Length));
++                foreach (var range in unavailable)
++                    if (start < range.End && end > range.Start)
++                        throw new NotSupportedException(
++                            $"VFS {name}: read [{start},{end}) intersects unsupported extended block [{range.Start},{range.End}).");
++                return source.Read(buffer);
++            }
++
++            protected override void Dispose(bool disposing)
++            {
++                if (disposing)
++                    source.Dispose();
++                base.Dispose(disposing);
+             }
+         }
+     }

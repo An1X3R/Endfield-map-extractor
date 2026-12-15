@@ -89,6 +89,27 @@ class ScannerMergeTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("ENDFIELD_TEST_SCANNER") and os.environ.get("ENDFIELD_TEST_SCAN_INDEX"),
                      "Set ENDFIELD_TEST_SCANNER and ENDFIELD_TEST_SCAN_INDEX for real game-bundle integration")
 class NativeScannerTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("ENDFIELD_TEST_EXTENDED_INDEX"),
+                         "Provide a TSV of extended bundles with assets/ containers")
+    def test_extended_blocks_preserve_cab_and_asset_names(self) -> None:
+        scanner = Path(os.environ["ENDFIELD_TEST_SCANNER"])
+        index = Path(os.environ["ENDFIELD_TEST_EXTENDED_INDEX"])
+        expected: list[str] = [line.split("\t", 1)[0] for line in index.read_text(encoding="utf-8-sig").splitlines()[1:]]
+        self.assertTrue(expected)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            work = root / "scan"
+            run_scanner_shards(scanner, index, work, root / "scan.log", 0, len(expected),
+                               ScannerCapacity(1, 2 * 1024**3, 1024**3, 8 * 1024**3),
+                               ("assets/",), no_cancel, lambda row: None, observe_helper)
+            for filename, field in (("bundle_candidates.jsonl", "containers"), ("bundle_cab_inventory.jsonl", "serialized")):
+                lines = (work / filename).read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(expected) + 1, len(lines))
+                for name, line in zip(expected, lines[:-1], strict=True):
+                    row = json.loads(line)
+                    self.assertEqual(name, row["logical_name"])
+                    self.assertTrue(row[field], name)
+
     def test_two_process_output_matches_serial_payload_order(self) -> None:
         scanner = Path(os.environ["ENDFIELD_TEST_SCANNER"])
         index = Path(os.environ["ENDFIELD_TEST_SCAN_INDEX"])
