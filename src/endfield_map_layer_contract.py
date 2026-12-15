@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from extractor_core.digests import sha256_blocks
+
 
 MANIFEST_FORMAT = "EndfieldRegionMapLayerManifest/1"
 DATASET_FORMAT = "EndfieldMapLayerDataset/1"
@@ -167,14 +169,8 @@ def stable_id(*parts: Any, prefix: str | None = None, length: int = 24) -> str:
 
 
 def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(chunk_size)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest().upper()
+        return sha256_blocks(iter(lambda: handle.read(chunk_size), b"")).upper()
 
 
 def sha256_json(value: Any) -> str:
@@ -528,20 +524,24 @@ def validate_manifest(manifest: Mapping[str, Any]) -> None:
                 raise ValueError(f"Layer {map_id}/{layer_name} lacks indexPath")
 
 
+_JSON_SCALARS = (str, int, float, bool, type(None))
+
+
 def validate_browser_safe_path_ids(value: Any, *, context: str = "root") -> None:
     """Reject Unity PathIDs that would be rounded by JavaScript JSON parsing."""
 
-    if isinstance(value, Mapping):
+    if type(value) is dict or isinstance(value, Mapping):
         for key, child in value.items():
-            child_context = f"{context}.{key}"
             if key in PATH_ID_FIELD_NAMES and child is not None:
                 if not isinstance(child, str) or DECIMAL_INTEGER_PATTERN.fullmatch(child) is None:
-                    raise ValueError(f"Unity PathID must be a decimal string at {child_context}: {child!r}")
-            validate_browser_safe_path_ids(child, context=child_context)
+                    raise ValueError(f"Unity PathID must be a decimal string at {context}.{key}: {child!r}")
+            if type(child) not in _JSON_SCALARS:
+                validate_browser_safe_path_ids(child, context=f"{context}.{key}")
         return
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+    if type(value) is list or isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         for index, child in enumerate(value):
-            validate_browser_safe_path_ids(child, context=f"{context}[{index}]")
+            if type(child) not in _JSON_SCALARS:
+                validate_browser_safe_path_ids(child, context=f"{context}[{index}]")
 
 
 def validate_dataset_index(index: Mapping[str, Any]) -> None:

@@ -17,7 +17,7 @@ from endfield_character_catalog import (
     CharacterResourceProvider, _JSON_GROUP, _TABLE_GROUP, _provider_details,
     _normalize_container_path, _read_virtual_payload, _virtual_file_index,
 )
-from endfield_character_sources import CharacterSourceContext, validate_character_storage
+from endfield_character_sources import CharacterSourceContext, game_vfs_sources, validate_character_storage
 from endfield_scene_export import run_scene_process
 from extractor_core.resources import load_group
 from extractor_core.scene_tables import read_scene_table
@@ -175,6 +175,18 @@ def read_enemy_model_index(path: Path) -> EnemyModelIndex:
                            _digest(raw.get("summary_sha256"), "summary_sha256"), bindings, tuple(unavailable))
 
 
+def enemy_reader_inputs(json_reader: Path) -> tuple[Path, ...]:
+    """Identify the pinned reader and the code that interprets its results."""
+    source_directory = Path(__file__).parent
+    helpers = tuple(source_directory / name for name in (
+        "endfield_character_enemy_index.py", "endfield_character_bundle_inputs.py", "endfield_character_catalog.py",
+        "endfield_character_cache.py", "endfield_character_sources.py", "endfield_scene_export.py",
+        "extractor_core/resources.py", "extractor_core/scene_tables.py", "extractor_core/vfs.py"))
+    reader = sorted(path for path in json_reader.parent.rglob("*")
+                    if path.suffix.casefold() in (".exe", ".dll", ".json") and path.is_file())
+    return (*reader, *helpers)
+
+
 def prepare_enemy_model_index(
     context: CharacterSourceContext,
     json_reader: Path,
@@ -187,17 +199,12 @@ def prepare_enemy_model_index(
     if not json_reader.is_file() or unity_version != "2021.3.34f5":
         raise EnemyModelIndexError(f"Enemy model indexing requires the configured pinned reader: reader={json_reader}, unity_version={unity_version}")
     vfs_root = context.game_root / "Endfield_Data/StreamingAssets/VFS"
-    source_directory = Path(__file__).parent
-    helper_paths = tuple(source_directory / name for name in (
-        "endfield_character_enemy_index.py", "endfield_character_bundle_inputs.py", "endfield_character_catalog.py",
-        "endfield_character_cache.py", "endfield_character_sources.py", "endfield_scene_export.py",
-        "extractor_core/resources.py", "extractor_core/scene_tables.py", "extractor_core/vfs.py"))
+    tool_inputs = enemy_reader_inputs(json_reader)
     source_paths = (context.game_root / "Endfield.exe", context.provider_index, context.resource_database, context.cab_inventory,
-                    *sorted(vfs_root.glob("*/*.blc")), *sorted(vfs_root.glob("*/*.chk")),
-                    *sorted(path for path in json_reader.parent.rglob("*") if path.is_file() and path.suffix.casefold() in (".exe", ".dll", ".json")), *helper_paths)
+                    *game_vfs_sources(context.game_root), *tool_inputs)
     cache = CharacterDataCache(context.cache_root)
     reader_hashes = tuple((str(path), cache.fingerprint_file(path, "enemy-reader/1", check_cancelled).sha256)
-                          for path in source_paths if path.is_relative_to(json_reader.parent) or path in helper_paths)
+                          for path in tool_inputs)
 
     def build() -> dict[str, object]:
         table_group = load_group(vfs_root, _TABLE_GROUP)

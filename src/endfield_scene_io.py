@@ -6,7 +6,6 @@ from collections.abc import ItemsView, Iterator, Mapping, ValuesView
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, fields, is_dataclass
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +15,8 @@ import sys
 import threading
 from typing import TYPE_CHECKING, Callable, Generic, TypeVar, TypedDict, cast
 from types import MappingProxyType
+
+from extractor_core.digests import sha256_stream
 
 if TYPE_CHECKING:
     from endfield_scene_manifest_store import ManifestSections
@@ -48,6 +49,12 @@ class _ReadOnlyObject(dict[str, object]):
     update = _reject_edit
 
 
+class SceneJsonObject(_ReadOnlyObject):
+    """A frozen JSON decoder result with string keys, unlike derived indexes."""
+
+    __slots__ = ()
+
+
 class _ReadOnlyArray(list[object]):
     """Expose JSON arrays to existing validators without allowing source mutation."""
 
@@ -68,14 +75,15 @@ class _ReadOnlyArray(list[object]):
 
 
 def _freeze_array(value: object) -> object:
-    if isinstance(value, list) and not isinstance(value, _ReadOnlyArray):
-        return _ReadOnlyArray(_freeze_array(item) for item in value)
+    if type(value) is list:
+        return _ReadOnlyArray(_freeze_array(item) if type(item) is list else item for item in value)
     return value
 
 
-def _read_only_object(value: dict[str, object]) -> _ReadOnlyObject:
+def _read_only_object(value: dict[str, object]) -> SceneJsonObject:
     # object_hook freezes children as decoding proceeds, avoiding a second full tree.
-    return _ReadOnlyObject((key, _freeze_array(item)) for key, item in value.items())
+    return SceneJsonObject({key: _freeze_array(item) if type(item) is list else item
+                            for key, item in value.items()})
 
 
 @dataclass(frozen=True)
@@ -93,6 +101,8 @@ class _FileStamp:
 class _Snapshot:
     stamp: _FileStamp
     value: object
+    retained_bytes: int
+    indexes: dict[type[object], object]
 
 
 @dataclass(frozen=True)
@@ -142,11 +152,13 @@ class SceneIoStatistics(TypedDict):
 
 
 _MANIFEST_BYTE_BUDGET = 512 * 1024 * 1024
+_SECTION_BYTE_BUDGET = 768 * 1024 * 1024
 _MANIFEST_COUNT_BUDGET = 256
 _RESOLUTION_COUNT_BUDGET = 131072
 _SOURCE_CACHE_BYTE_BUDGET = 768 * 1024 * 1024
-_SINGLE_PLAN_SOURCE_CACHE_BYPASS = frozenset({
-    "scene-manifest-index", "dynamic-scene-renderers",
+_BATCH_LOCAL_SLOTS = frozenset({"dynamic-scene-renderers", "scene-spatial-selection-v2"})
+_SINGLE_PLAN_SOURCE_CACHE_BYPASS = _BATCH_LOCAL_SLOTS | frozenset({
+    "scene-manifest-index", "raw-scene-renderers", "scene-selection-instances",
 })
 
 
@@ -211,6 +223,23 @@ class SceneIoSession:
         """Recheck payload paths after extraction while stamped source data stays reusable."""
         self._require_owner()
         self.resolutions.clear()
+
+    def retain_manifest(self, key: tuple[int, int] | Path, snapshot: _Snapshot) -> None:
+        """Charge lazy snapshots only for the compact sections actually decoded."""
+        previous = self.snapshots.pop(key, None)
+        if previous is not None:
+            self.retained_bytes -= previous.retained_bytes
+        limit = _SECTION_BYTE_BUDGET if self.manifest_cache_root is not None else _MANIFEST_BYTE_BUDGET
+        if snapshot.retained_bytes > limit:
+            self.manifest_evictions += 1
+            return
+        while self.snapshots and (self.retained_bytes + snapshot.retained_bytes > limit
+                                  or len(self.snapshots) >= _MANIFEST_COUNT_BUDGET):
+            _, evicted = self.snapshots.popitem(last=False)
+            self.retained_bytes -= evicted.retained_bytes
+            self.manifest_evictions += 1
+        self.snapshots[key] = snapshot
+        self.retained_bytes += snapshot.retained_bytes
 
     def cached_source_value(self, slot: SceneSourceCacheSlot[T], source_paths: tuple[Path, ...],
                             qualifiers: tuple[str, ...], factory: Callable[[], T]) -> T:
@@ -352,6 +381,11 @@ def scene_io_session() -> AbstractContextManager[SceneIoSession]:
     return _scene_io_scope(_SOURCE_CACHE_BYTE_BUDGET, frozenset())
 
 
+def batched_scene_plan_io_session() -> AbstractContextManager[SceneIoSession]:
+    """Keep common inputs, releasing sector-specific results after each plan."""
+    return _scene_io_scope(_SOURCE_CACHE_BYTE_BUDGET, _BATCH_LOCAL_SLOTS)
+
+
 def single_scene_plan_io_session() -> AbstractContextManager[SceneIoSession]:
     """Keep resource-check catalogs while bypassing indexes used only by planning."""
     return _scene_io_scope(_SOURCE_CACHE_BYTE_BUDGET, _SINGLE_PLAN_SOURCE_CACHE_BYPASS)
@@ -390,12 +424,13 @@ class _SectionedManifest(_ReadOnlyObject):
     """Read immutable top-level fields on demand from an authenticated section file."""
 
     def __init__(self, sections: ManifestSections, source: Path,
-                 stamp: _FileStamp, session: SceneIoSession) -> None:
+                 stamp: _FileStamp, session: SceneIoSession, cache_key: tuple[int, int] | Path) -> None:
         dict.__init__(self, ((key, None) for key in sections.keys))
         self.sections = sections
         self.source = source
         self.stamp = stamp
         self.session = session
+        self.cache_key = cache_key
         self.loaded: set[str] = set()
 
     def __getitem__(self, key: str) -> object:
@@ -411,6 +446,10 @@ class _SectionedManifest(_ReadOnlyObject):
             self.loaded.add(key)
             self.session.manifest_section_reads += 1
             self.session.manifest_section_bytes += len(payload)
+            previous = self.session.snapshots.get(self.cache_key)
+            if previous is not None and previous.value is self:
+                self.session.retain_manifest(self.cache_key, _Snapshot(
+                    self.stamp, self, previous.retained_bytes + len(payload), previous.indexes))
         return dict.__getitem__(self, key)
 
     def get(self, key: str, *defaults: object) -> object:
@@ -627,7 +666,7 @@ def _windows_file_stamp(path: Path, value: os.stat_result) -> _FileStamp:
         if sequence is None:
             # Keep the write-exclusion handle open throughout the exact content read.
             with path.open("rb") as source:
-                fingerprint = hashlib.file_digest(source, "sha256").hexdigest()
+                fingerprint = sha256_stream(source)
         return _FileStamp(value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns,
                           int(info.ChangeTime), sequence, fingerprint)
     finally:
@@ -696,6 +735,19 @@ def _estimate_cached_value_bounded(value: object, seen: set[int], maximum: int |
     return size
 
 
+def scene_manifest_index(manifest: dict[str, object], index_type: type[T]) -> T:
+    """Share derived indexes only while the exact immutable snapshot is retained."""
+    if not isinstance(manifest, _SectionedManifest):
+        return index_type(manifest)
+    manifest.session._require_owner()
+    snapshot = manifest.session.snapshots.get(manifest.cache_key)
+    if snapshot is None or snapshot.value is not manifest:
+        return index_type(manifest)
+    if index_type not in snapshot.indexes:
+        snapshot.indexes[index_type] = index_type(manifest)
+    return cast(T, snapshot.indexes[index_type])
+
+
 def read_scene_manifest(path: Path) -> object:
     """Read a fresh version or reuse its immutable parse; integrity hashes remain external."""
     session = _active_session()
@@ -728,17 +780,10 @@ def read_scene_manifest(path: Path) -> object:
         identity = json.dumps({"source": str(resolved), "stamp": asdict(before)},
                               sort_keys=True, separators=(",", ":"))
         sections = open_manifest_sections(resolved, session.manifest_cache_root, identity)
-        value = _SectionedManifest(sections, resolved, before, session)
+        value = _SectionedManifest(sections, resolved, before, session, key)
     if _file_stamp(resolved) != before:
         raise SceneInputChangedError(f"Scene manifest changed during read: path={resolved}")
-    if before.bytes <= _MANIFEST_BYTE_BUDGET:
-        while session.snapshots and (session.retained_bytes + before.bytes > _MANIFEST_BYTE_BUDGET
-                                    or len(session.snapshots) >= _MANIFEST_COUNT_BUDGET):
-            _, evicted = session.snapshots.popitem(last=False)
-            session.retained_bytes -= evicted.stamp.bytes
-            session.manifest_evictions += 1
-        session.snapshots[key] = _Snapshot(before, value)
-        session.retained_bytes += before.bytes
+    session.retain_manifest(key, _Snapshot(before, value, 0 if isinstance(value, _SectionedManifest) else before.bytes, {}))
     session.manifest_reads += 1
     session.manifest_bytes += before.bytes
     return value

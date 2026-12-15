@@ -714,8 +714,9 @@ def apply_basic_expressions(
     }
     try:
         original_mesh_data, copied_mesh_data_rows = _make_mesh_data_single_user(meshes)
-        verify_invariants(before_invariants, mesh_names)
-        verify_preserved_shapes(before_shapes, mesh_names)
+        if copied_mesh_data_rows:
+            verify_invariants(before_invariants, mesh_names)
+            verify_preserved_shapes(before_shapes, mesh_names)
     except Exception:
         _restore_original_mesh_data(meshes, original_mesh_data)
         raise

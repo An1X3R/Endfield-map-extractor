@@ -17,8 +17,9 @@ from endfield_character_runtime import configure_character_runtime
 from endfield_character_selection import CharacterSelection
 from endfield_character_service import (
     CharacterService, CharacterServiceError, _PATH_DEFAULTS, _VALUE_DEFAULTS, _digest,
-    require_character_export_blender,
+    _reader_capacity, require_character_export_blender,
 )
+from endfield_scene_capacity import SystemMemorySnapshot
 from endfield_character_sources import CharacterSourceContext, game_source_stamps, prepare_character_sources
 from endfield_character_tools import character_tool_source_identity
 from endfield_dependency_bootstrap import helper_source_identity
@@ -34,6 +35,16 @@ def no_progress(stage: str, fraction: float, message: str) -> None:
 
 
 class CharacterServiceTests(unittest.TestCase):
+    def test_reader_capacity_distinguishes_paging_from_parallel_working_space(self) -> None:
+        gib: int = 1024**3
+        paging: SystemMemorySnapshot = SystemMemorySnapshot(2 * gib, 32 * gib, 38 * gib, 96 * gib)
+        self.assertTrue(_reader_capacity(paging, 0))
+        self.assertFalse(_reader_capacity(paging, 1))
+        self.assertFalse(_reader_capacity(SystemMemorySnapshot(7 * gib, 32 * gib, 3 * gib, 96 * gib), 0))
+        ample: SystemMemorySnapshot = SystemMemorySnapshot(6 * gib, 32 * gib, 9 * gib, 96 * gib)
+        self.assertTrue(_reader_capacity(ample, 1))
+        self.assertFalse(_reader_capacity(ample, 2))
+
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)

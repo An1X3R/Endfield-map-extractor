@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from endfield_scene_io import read_scene_manifest
@@ -129,33 +130,51 @@ def _array(value: object, context: str) -> list[object]:
     return cast(list[object], value)
 
 
-def _indices(manifests: tuple[Path, ...]) -> tuple[dict[str, dict[tuple[str, int], DirectEffectAsset]],
-                                                   dict[tuple[str, int], tuple[_MeshExport, ...]]]:
+def _effect_containers(paths: Iterable[str]) -> frozenset[str]:
+    names = (path.replace("\\", "/").casefold().partition("##")[0] for path in paths)
+    return frozenset(name for name in names if "/effects/" in name)
+
+
+def _indices(manifests: tuple[Path, ...], requested: frozenset[str] | None) -> tuple[
+        dict[str, dict[tuple[str, int], DirectEffectAsset]], dict[tuple[str, int], tuple[_MeshExport, ...]]]:
     containers: dict[str, dict[tuple[str, int], DirectEffectAsset]] = {}
     exports: dict[tuple[str, int], list[_MeshExport]] = {}
+    if requested is not None and not requested:
+        return {}, {}
+    sources: list[tuple[Path, dict[str, object]]] = []
     for manifest in manifests:
         data = require_object(read_scene_manifest(resolve_export_path(manifest)), "Direct FX manifest")
         if data.get("Format") != "EndfieldSceneProbe/1":
             raise ValueError(f"Direct FX requires SceneProbe manifest: path={manifest}")
+        sources.append((manifest, data))
         for value in _array(data.get("Containers"), "Containers"):
             container = require_object(value, "Direct FX container")
             raw = container.get("Asset")
             if raw is None or require_object(raw, "Direct FX container asset").get("Type") not in ("Mesh", "Material"):
                 continue
-            asset = _asset(raw)
             name = container.get("Container")
             if not isinstance(name, str):
                 raise ValueError(f"Direct FX container path missing: path={manifest}")
             path = name.replace("\\", "/").casefold()
+            if "/effects/" not in path or (requested is not None and path not in requested):
+                continue
+            asset = _asset(raw)
             key = reference_key(asset)
             prior = containers.setdefault(path, {}).get(key)
             if prior is not None and prior != asset:
                 raise ValueError(f"Conflicting direct FX asset metadata: path={path}, asset={key}")
             containers[path][key] = asset
+    # A mesh and its named container may be in different manifests.
+    needed = {key for values in containers.values() for key, asset in values.items() if asset["Type"] == "Mesh"}
+    if not needed:
+        return containers, {}
+    for manifest, data in sources:
         for value in _array(data.get("MeshExports"), "MeshExports"):
             export = require_object(value, "Direct FX mesh export")
-            asset = _asset(export["Asset"])
-            exports.setdefault(reference_key(asset), []).append(_MeshExport(asset, manifest, export))
+            raw = require_object(export["Asset"], "Direct FX mesh export asset")
+            key = reference_key(raw)
+            if key in needed:
+                exports.setdefault(key, []).append(_MeshExport(_asset(raw), manifest, export))
     return containers, {key: tuple(values) for key, values in exports.items()}
 
 
@@ -174,7 +193,7 @@ def _complete_mesh(candidates: tuple[_MeshExport, ...]) -> _MeshExport | None:
 
 def ready_effect_mesh_paths(manifests: tuple[Path, ...]) -> frozenset[str]:
     """Expose stream-qualified FX mesh paths for automatic dependency reprobes."""
-    containers, exports = _indices(manifests)
+    containers, exports = _indices(manifests, None)
     complete = {key for key, values in exports.items()
                 if any(effect_mesh_streams_ready(value.export, value.manifest) for value in values)}
     ready: set[str] = set()
@@ -189,7 +208,7 @@ def ready_effect_mesh_paths(manifests: tuple[Path, ...]) -> frozenset[str]:
 
 def ready_requested_effect_mesh_paths(manifests: tuple[Path, ...], requested: frozenset[str]) -> frozenset[str]:
     """Check stream sidecars only for the exact requested FX meshes."""
-    containers, exports = _indices(manifests)
+    containers, exports = _indices(manifests, _effect_containers(requested))
     requested_by_key: dict[tuple[str, int], set[str]] = {}
     for value in requested:
         normalized = value.replace("\\", "/").casefold()
@@ -275,7 +294,11 @@ def build_direct_effect_plan(inventory: DynamicSceneRendererInventory, bounds: M
                              materials: Mapping[tuple[str, int], MaterialRecord],
                              scene_color_snapshot: SceneColorSnapshotPlan | None) -> DirectEffectPlanResult:
     """Select real FX assets, retain source placement identity and report missing inputs."""
-    containers, exports = _indices(manifests)
+    selected_records = tuple(record for record in inventory.records
+                             if bounds["xmin"] <= record.matrix[12] < bounds["xmax"]
+                             and bounds["zmin"] <= record.matrix[14] < bounds["zmax"])
+    paths = (path for record in selected_records for pair in record.pairs for path in (pair.mesh_path, pair.material_path))
+    containers, exports = _indices(manifests, _effect_containers(paths))
     sources = {source.virtual_path: source for source in inventory.sources}
     required: set[str] = set()
     stream_paths: set[str] = set()
@@ -284,10 +307,7 @@ def build_direct_effect_plan(inventory: DynamicSceneRendererInventory, bounds: M
     seen: set[tuple[str, int]] = set()
     selected = 0
     resolved_meshes: dict[tuple[str, int], _MeshExport | None] = {}
-    for record in inventory.records:
-        x, z = record.matrix[12], record.matrix[14]
-        if not (bounds["xmin"] <= x < bounds["xmax"] and bounds["zmin"] <= z < bounds["zmax"]):
-            continue
+    for record in selected_records:
         for index, pair in enumerate(record.pairs):
             mesh_path = pair.mesh_path.replace("\\", "/").casefold()
             material_path = pair.material_path.replace("\\", "/").casefold()

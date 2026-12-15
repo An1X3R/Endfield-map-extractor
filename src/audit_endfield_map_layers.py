@@ -99,17 +99,30 @@ def verify_source_evidence(
 
 
 def verify_instances(
-    root: Path, map_id: str, index: Mapping[str, Any], checks: list[dict[str, Any]]
+    root: Path, map_id: str, index: Mapping[str, Any], checks: list[dict[str, Any]],
+    written_index_digest: str | None,
 ) -> dict[str, Any]:
     record_count = 0
     category_counts: Counter[str] = Counter()
     binding_counts: Counter[str] = Counter()
     category_binding_counts: Counter[tuple[str, str]] = Counter()
     shard_failures = []
+    if written_index_digest is not None:
+        if sha256_json(index) != written_index_digest:
+            raise ValueError(f"Instance index changed after validation: map={map_id}")
+        for category, counts in index["categoryBindingCounts"].items():
+            for binding, count in counts.items():
+                category_binding_counts[category, binding] = count
     for shard in index.get("shards") or []:
         path = root / str(shard["path"])
         if not path.is_file() or sha256_file(path) != str(shard["sha256"]):
             shard_failures.append({"path": shard["path"], "reason": "missing_or_hash"})
+            continue
+        if written_index_digest is not None:
+            # The writer validated each row before compression. Verify its exact bytes above.
+            category_counts.update(shard["categoryCounts"])
+            binding_counts.update(shard["bindingCounts"])
+            record_count += int(shard["recordCount"])
             continue
         local_count = 0
         for record in iter_jsonl_gzip(path):
@@ -426,6 +439,15 @@ def verify_samples(root: Path, manifest: Mapping[str, Any], checks: list[dict[st
 
 
 def audit(root: Path, verify_source_hashes: bool) -> dict[str, Any]:
+    return _audit(root, verify_source_hashes, {})
+
+
+def audit_written_layers(root: Path, receipts: Mapping[str, str]) -> dict[str, object]:
+    """Reuse only this build's validation, never receipts read back from a previous run."""
+    return _audit(root, True, receipts)
+
+
+def _audit(root: Path, verify_source_hashes: bool, receipts: Mapping[str, str]) -> dict[str, object]:
     resolved = root.expanduser().resolve()
     manifest_path = resolved / "region_map_layer_manifest.json"
     manifest = load_json(manifest_path)
@@ -453,7 +475,7 @@ def audit(root: Path, verify_source_hashes: bool) -> dict[str, Any]:
         layers = manifest["maps"][map_id]["layers"]
         instance_index = load_json(resolved / str(layers["instances"]["indexPath"]))
         validate_dataset_index(instance_index)
-        instance_summaries[map_id] = verify_instances(resolved, map_id, instance_index, checks)
+        instance_summaries[map_id] = verify_instances(resolved, map_id, instance_index, checks, receipts.get(map_id))
         effects_index = load_json(resolved / str(layers["effects"]["indexPath"]))
         validate_dataset_index(effects_index)
         verify_effects(resolved, map_id, effects_index, checks)

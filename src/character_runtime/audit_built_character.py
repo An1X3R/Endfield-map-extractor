@@ -29,6 +29,7 @@ def main(args: argparse.Namespace) -> None:
     if io_path(args.output).exists():
         raise FileExistsError(args.output)
     sys.path.insert(0, str(args.repository_src))
+    from extractor_core.digests import sha256_bytes, sha256_path
     from audit_character_materials import source_geometry_digest_with_visibility
     from attach_character_live_shadows import SHADOW_MODIFIER
     from preview_character import verify_saved_static_bind_pose
@@ -44,7 +45,7 @@ def main(args: argparse.Namespace) -> None:
         raise ValueError('Expected stable local/parent-chain source geometry fingerprints')
     blend = Path(string_value(receipt['output'], 'output')).resolve(strict=True)
     expected_hash = string_value(receipt['sha256'], 'sha256')
-    digest = hashlib.sha256(io_path(blend).read_bytes()).hexdigest()
+    digest = sha256_path(io_path(blend))
     if digest != expected_hash:
         raise AssertionError(f'Built file differs from its receipt: {blend}')
     bpy.ops.wm.open_mainfile(filepath=extended_path(blend), use_scripts=False)
@@ -207,7 +208,7 @@ def main(args: argparse.Namespace) -> None:
         if image is None or image.packed_file is None:
             raise AssertionError(f'Source texture is missing or unpacked: {name}')
         image.pixels[0]
-        if not image.has_data or hashlib.sha256(image.packed_file.data).hexdigest() != row['sha256']:
+        if not image.has_data or sha256_bytes(image.packed_file.data) != row['sha256']:
             raise AssertionError(f'Packed source texture bytes differ: {name}')
         if list(image.size) != row['dimensions'] or image.colorspace_settings.name != row['color_space'] or image.alpha_mode != row['alpha_mode']:
             raise AssertionError(f'Source texture interpretation differs: {name}')

@@ -7,7 +7,7 @@ import re
 import sqlite3
 import struct
 import json
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, TypedDict
@@ -145,8 +145,12 @@ def extract_bootstrap_metadata(
     return results
 
 
-def iter_path_records(path: Path):
-    data = path.read_bytes()
+def iter_path_records(path: Path) -> Iterator[tuple[int, str, bytes, int]]:
+    return iter_path_record_bytes(path.read_bytes())
+
+
+def iter_path_record_bytes(data: bytes) -> Iterator[tuple[int, str, bytes, int]]:
+    """Iterate the validated table from a single source snapshot."""
     if len(data) < 8:
         raise BootstrapExtractionError("StringPathHash.bin is too short")
     strings_offset, count = struct.unpack_from("<II", data)
@@ -205,29 +209,32 @@ def build_resource_database(
                 chunk_name TEXT NOT NULL, chunk_offset INTEGER NOT NULL, byte_length INTEGER NOT NULL,
                 data_md5 TEXT NOT NULL, present_in_manifest INTEGER NOT NULL
             );
-            CREATE INDEX paths_folded_idx ON paths(path_folded);
-            CREATE INDEX bundles_virtual_path_idx ON bundles(virtual_path);
             """
         )
-        batch = []
+        _check_cancelled(cancelled)
+        batch: list[tuple[int, str, str, bytes, int]] = []
         path_count = 0
         for row in iter_path_records(string_path_hash):
-            _check_cancelled(cancelled)
             index, value, opaque, offset = row
             batch.append((index, value, value.casefold(), opaque, offset))
             if len(batch) >= 5000:
+                _check_cancelled(cancelled)
                 connection.executemany("INSERT INTO paths VALUES (?, ?, ?, ?, ?)", batch)
                 batch.clear()
             path_count += 1
         if batch:
+            _check_cancelled(cancelled)
             connection.executemany("INSERT INTO paths VALUES (?, ?, ?, ?, ?)", batch)
+        _check_cancelled(cancelled)
+        connection.execute("CREATE INDEX paths_folded_idx ON paths(path_folded)")
+        _check_cancelled(cancelled)
         _emit(progress, "resource_index", 0.55, "Indexed StringPathHash", pathCount=path_count)
 
         manifest_clear = brotli.decompress(manifest.read_bytes())
         manifest_bundles = {
             match.group().decode("utf-16le").casefold() for match in BUNDLE_PATTERN.finditer(manifest_clear)
         }
-        bundle_rows = []
+        bundle_rows: list[tuple[str, str, str, str, int, int, str, int]] = []
         outer_names = set()
         for group_index, (group_hash, category) in enumerate(BUNDLE_GROUPS, start=1):
             _check_cancelled(cancelled)
@@ -247,13 +254,21 @@ def build_resource_database(
                         int(logical_name in manifest_bundles),
                     )
                 )
+                if len(bundle_rows) >= 5000:
+                    _check_cancelled(cancelled)
+                    connection.executemany("INSERT INTO bundles VALUES (?, ?, ?, ?, ?, ?, ?, ?)", bundle_rows)
+                    bundle_rows.clear()
             _emit(
                 progress,
                 "resource_index",
                 0.55 + 0.4 * group_index / len(BUNDLE_GROUPS),
                 f"Indexed bundle group {group_hash}",
             )
-        connection.executemany("INSERT INTO bundles VALUES (?, ?, ?, ?, ?, ?, ?, ?)", bundle_rows)
+        _check_cancelled(cancelled)
+        if bundle_rows:
+            connection.executemany("INSERT INTO bundles VALUES (?, ?, ?, ?, ?, ?, ?, ?)", bundle_rows)
+        connection.execute("CREATE INDEX bundles_virtual_path_idx ON bundles(virtual_path)")
+        _check_cancelled(cancelled)
         meta = {
             "format": "EndfieldResourceDB/1",
             "path_count": str(path_count),
@@ -590,6 +605,8 @@ def extract_candidate_bundles(
             + ", ".join(missing[:8])
         )
     groups: dict[str, tuple[vfs.VfsGroup, dict[str, vfs.VfsFile]]] = {}
+    chunks: dict[tuple[str, str], Path] = {}
+    directories: set[Path] = set()
     key = bytes.fromhex(vfs.DEFAULT_VFS_KEY_HEX)
     extracted = 0
     total_bytes = 0
@@ -610,11 +627,15 @@ def extract_candidate_bundles(
             )
         category, _, file_name = str(logical_name).partition("/")
         target_dir = root / (category or "bundles")
-        target_dir.mkdir(parents=True, exist_ok=True)
+        if target_dir not in directories:
+            target_dir.mkdir(exist_ok=True)
+            directories.add(target_dir)
         target = target_dir / (file_name or f"{item.file_data_md5}.ab")
-        if target.exists():
-            raise FileExistsError(f"Refusing to overwrite candidate bundle: {target}")
-        chunk_path = resolve_vfs_file(game_vfs, group_key, f"{item.file_chunk_md5_name}.chk")
+        chunk_key = (group_key, item.file_chunk_md5_name)
+        chunk_path = chunks.get(chunk_key)
+        if chunk_path is None:
+            chunk_path = resolve_vfs_file(game_vfs, group_key, f"{item.file_chunk_md5_name}.chk")
+            chunks[chunk_key] = chunk_path
         with chunk_path.open("rb") as input_stream, target.open("xb") as output_stream:
             digest = vfs.copy_virtual_file(input_stream, output_stream, item, group.version, key)
         if digest != item.file_data_md5.upper():
@@ -622,7 +643,7 @@ def extract_candidate_bundles(
                 f"Candidate bundle checksum mismatch for {logical_name}: {digest}"
             )
         extracted += 1
-        total_bytes += target.stat().st_size
+        total_bytes += item.length
         _emit(
             progress,
             "scene_candidate_bundles",

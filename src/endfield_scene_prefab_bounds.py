@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping, cast
@@ -11,6 +10,7 @@ from endfield_scene_effects_plan import _PrefabCandidate, _anchor_matrix
 from endfield_scene_material_contract import reference_key, require_object, resolve_export_path
 from endfield_scene_spatial_plan import owns_static_footprint
 from endfield_scene_io import SceneSourceCacheSlot, cached_scene_source_value
+from extractor_core.digests import sha256_path
 
 if TYPE_CHECKING:
     from extractor_core.dynamic_models import DynamicModelInventory
@@ -54,20 +54,16 @@ def _node_matrix(node: Mapping[str, object]) -> tuple[float, ...]:
 
 def _prefab_renderer_bounds(candidate: _PrefabCandidate) -> tuple[dict[str, object], ...]:
     """Prepare source-local renderer bounds once per prefab, without placement transforms."""
-    from endfield_scene_effects_plan import _root_members
     from endfield_scene_prefab_geometry_plan import _lod_exclusions, _owner_chain
 
-    members = _root_members(candidate)
     lod_exclusions = _lod_exclusions(candidate)
     entries = candidate.data.get("MeshBounds")
     if not isinstance(entries, list):
         raise ValueError(f"Prefab source MeshBounds metadata is missing: prefab={candidate.path}")
-    meshes = {reference_key(require_object(row["Asset"], "bounds mesh")): row
-              for value in entries for row in [require_object(value, "source mesh bounds")]}
+    meshes = candidate.source.mesh_bounds
     renderers: list[dict[str, object]] = []
-    for value in cast(list[object], candidate.data["Nodes"]):
-        node = require_object(value, "bounds source node")
-        if reference_key(node) not in members or node.get("RendererType") is None:
+    for node in candidate.nodes:
+        if node.get("RendererType") is None:
             continue
         chain = _owner_chain(candidate, reference_key(node))
         if any(type(member.get("GameObjectActive")) is not bool for member in chain) or type(node.get("RendererEnabled")) is not bool:
@@ -211,8 +207,7 @@ def select_prefab_geometry_inventory(
                 continue
             selected.append(record)
             if candidate.manifest not in digests:
-                with resolve_export_path(candidate.manifest).open("rb") as stream:
-                    digests[candidate.manifest] = hashlib.file_digest(stream, "sha256").hexdigest()
+                digests[candidate.manifest] = sha256_path(resolve_export_path(candidate.manifest))
             evidence[record.key] = {**coverage, "selection_bounds": list(selection), "batch_bounds": list(bounds),
                 "source_manifest": str(candidate.manifest), "source_manifest_sha256": digests[candidate.manifest],
                 "selection": "complete_prefab_intersects_half_open_xz_region",
@@ -229,8 +224,7 @@ def validate_prefab_selection_evidence(placement: Mapping[str, object], batch_bo
 
     proof = require_object(placement.get("geometry_selection"), "prefab geometry selection evidence")
     manifest = Path(str(proof["source_manifest"]))
-    with resolve_export_path(manifest).open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    digest = sha256_path(resolve_export_path(manifest))
     if digest != proof.get("source_manifest_sha256"):
         raise ValueError(f"Prefab bounds source manifest changed: path={manifest}")
     path = str(placement["prefab_path"]).replace("\\", "/").casefold()

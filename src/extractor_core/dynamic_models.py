@@ -19,9 +19,6 @@ from .resources import load_group, validate_vfs_root
 from .scene_identity import validate_scene_id
 
 
-MODEL_STRIDE = 96
-
-
 class DynamicModelDecodeError(ValueError):
     """A prefab placement or its exact source path cannot be decoded."""
 
@@ -72,8 +69,23 @@ _MODEL_INVENTORY_CACHE = SceneSourceCacheSlot(
 )
 
 
+def _model_stride(data: bytes, grid: int, models: int, count: int, virtual_path: str) -> int:
+    """Measure the struct vector up to the next grid vector and its alignment padding."""
+    fields = fb.table_fields(data, grid)
+    boundary = min((fb.offset_target(data, grid + offset) for offset in fields[3:7] if offset),
+                   default=len(data))
+    for stride in fb.DYNAMIC_MODEL_STRIDES:
+        end = models + count * stride
+        if boundary <= len(data) and boundary - end in (0, 4) and not any(data[end:boundary]):
+            return stride
+    raise DynamicModelDecodeError(
+        f"Unsupported model vector extent: path={virtual_path}, grid={grid}, "
+        f"start={models}, boundary={boundary}, count={count}, bytes={len(data)}"
+    )
+
+
 def _decode_model_file(data: bytes, virtual_path: str) -> tuple[_ModelPlacement, ...]:
-    """Decode the 96-byte FBDynamicSceneModel struct; VisInfo is not mesh bounds."""
+    """Decode FBDynamicSceneModel structs; VisInfo is not mesh bounds."""
     if len(data) < 8:
         raise DynamicModelDecodeError(f"Model source is too short: path={virtual_path}, bytes={len(data)}")
     rows: list[_ModelPlacement] = []
@@ -83,9 +95,12 @@ def _decode_model_file(data: bytes, virtual_path: str) -> tuple[_ModelPlacement,
             raise DynamicModelDecodeError(f"Model source grid field is missing: path={virtual_path}")
         for grid_index in range(grid_count):
             grid = fb.table_vector_element(data, grids, grid_index)
-            models, model_count = _vector(data, grid, 7, MODEL_STRIDE)
+            models, model_count = _vector(data, grid, 7, min(fb.DYNAMIC_MODEL_STRIDES))
+            if not model_count:
+                continue
+            stride = _model_stride(data, grid, models, model_count, virtual_path)
             for index in range(model_count):
-                offset = models + MODEL_STRIDE * index
+                offset = models + stride * index
                 guid = struct.unpack_from("<4I", data, offset)
                 position = struct.unpack_from("<3f", data, offset + 16)
                 rotation = struct.unpack_from("<3f", data, offset + 28)
@@ -104,7 +119,7 @@ def _decode_model_file(data: bytes, virtual_path: str) -> tuple[_ModelPlacement,
                 rows.append(_ModelPlacement(
                     f"{virtual_path}:model:{grid_index}:{index}", virtual_path, grid_index, index, offset,
                     guid, data[offset + 64:offset + 72].hex(), position, rotation, scale, chain, center,
-                    radius, distance, importance, data[offset:offset + MODEL_STRIDE].hex(),
+                    radius, distance, importance, data[offset:offset + stride].hex(),
                 ))
     except (EffectDecodeError, struct.error) as error:
         raise DynamicModelDecodeError(f"Model FlatBuffer decode failed: path={virtual_path}, error={error}") from error

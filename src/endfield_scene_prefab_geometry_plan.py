@@ -7,13 +7,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Mapping, NotRequired, TypedDict, cast
 
 from endfield_map_layer_contract import classify_entity
-from endfield_scene_effects_plan import _PrefabCandidate, _anchor_matrix, _asset, _manifest, _root_members
+from endfield_scene_effects_plan import _PrefabCandidate, _anchor_matrix, _asset, _manifest, prefab_source
 from endfield_scene_material_contract import MaterialRecord, reference_key, require_object, resolve_export_path, supported_slots
 from endfield_scene_mesh_uv_contract import MeshUvCatalog, RequiredUvStreams, SourceUvStream, required_uv_channels, source_uv_streams
 from endfield_scene_native_draw_evidence import NativeUndrawnEvidence, native_undrawn_evidence, native_undrawn_index
 from endfield_scene_slot_contract import validate_ordered_surface_passes
 from endfield_scene_skin_contract import SourceSceneSkin, source_scene_skin
 from endfield_scene_runtime_material_roles import separate_surface_role, source_runtime_fog_provider
+from extractor_core.flatbuffer import DYNAMIC_MODEL_STRIDES
 
 if TYPE_CHECKING:
     from extractor_core.dynamic_models import DynamicModelInventory
@@ -87,8 +88,11 @@ class PrefabGeometryPlan:
 def prefab_candidates(manifests: tuple[Path, ...], requested: frozenset[str]) -> dict[str, _PrefabCandidate]:
     """Index source GameObjects independently of ParticleSystem probe coverage."""
     result: dict[str, _PrefabCandidate] = {}
+    if not requested:
+        return result
     for path in manifests:
         data = _manifest(resolve_export_path(path))
+        source = prefab_source(data)
         for value in cast(list[object], data["Containers"]):
             row = require_object(value, "prefab container")
             name = str(row["Container"]).replace("\\", "/").casefold()
@@ -100,7 +104,7 @@ def prefab_candidates(manifests: tuple[Path, ...], requested: frozenset[str]) ->
             previous = result.get(name)
             if previous is not None and reference_key(previous.root) != reference_key(asset):
                 raise ValueError(f"Ordinary prefab container has conflicting roots: path={name}")
-            result[name] = _PrefabCandidate(name, asset, path, data)
+            result[name] = _PrefabCandidate(name, asset, path, source)
     return result
 
 
@@ -116,9 +120,9 @@ def prefab_material_pass_indices(submeshes: int, material_count: int) -> list[li
 
 
 def _owner_chain(candidate: _PrefabCandidate, owner: tuple[str, int]) -> tuple[dict[str, object], ...]:
-    nodes = {reference_key(node): node for value in cast(list[object], candidate.data["Nodes"])
-             for node in [require_object(value, "prefab node")]}
-    transforms = {(key[0], node["TransformPathId"]): key for key, node in nodes.items()}
+    hierarchy = candidate.source.hierarchy
+    nodes = hierarchy.nodes
+    transforms = hierarchy.transforms
     root = reference_key(candidate.root)
     chain: list[dict[str, object]] = []
     seen: set[tuple[str, int]] = set()
@@ -146,13 +150,10 @@ def observed_prefab_geometry_paths(
     for name, candidate in prefab_candidates(manifests, requested).items():
         if not isinstance(candidate.data.get("LodGroups"), list):
             continue
-        members = _root_members(candidate)
-        exports = {reference_key(require_object(require_object(value, "mesh export")["Asset"], "mesh asset")):
-                   require_object(value, "mesh export") for value in cast(list[object], candidate.data["MeshExports"])}
+        exports = candidate.source.exports
         complete = True
-        for value in cast(list[object], candidate.data["Nodes"]):
-            node = require_object(value, "prefab node")
-            if reference_key(node) not in members or node.get("RendererType") not in ("MeshRenderer", "SkinnedMeshRenderer"):
+        for node in candidate.nodes:
+            if node.get("RendererType") not in ("MeshRenderer", "SkinnedMeshRenderer"):
                 continue
             role = node.get("RendererRole")
             if (not isinstance(role, dict) or type(role.get("CastShadows")) is not int or role["CastShadows"] not in (0, 1, 2, 3, 4)
@@ -189,13 +190,10 @@ def _lod_exclusions(candidate: _PrefabCandidate) -> dict[tuple[str, int], dict[s
     groups = candidate.data.get("LodGroups")
     if not isinstance(groups, list):
         raise ValueError(f"Prefab requires SceneProbe LodGroups evidence; refresh its resource closure: prefab={candidate.path}")
-    members = _root_members(candidate)
+    indexed = candidate.source.lod_groups
     excluded: dict[tuple[str, int], dict[str, object]] = {}
     selected: set[tuple[str, int]] = set()
-    for value in groups:
-        group = require_object(value, "prefab LODGroup")
-        if reference_key(require_object(group["GameObject"], "LODGroup owner")) not in members:
-            continue
+    for _, group in sorted(item for key in candidate.members for item in indexed.get(key, ())):
         owner_chain = _owner_chain(candidate, reference_key(require_object(group["GameObject"], "LODGroup owner")))
         if any(type(node.get("GameObjectActive")) is not bool for node in owner_chain):
             raise ValueError(f"Prefab LODGroup source activity is missing: group={group.get('Asset')}")
@@ -223,19 +221,15 @@ def _lod_exclusions(candidate: _PrefabCandidate) -> dict[tuple[str, int], dict[s
 
 
 def _prefab_mesh_binding(
-    candidate: _PrefabCandidate, mesh_asset: Mapping[str, object], containers: Mapping[str, set[tuple[str, int]]],
+    candidate: _PrefabCandidate, mesh_asset: Mapping[str, object], container_paths: Mapping[tuple[str, int], str],
 ) -> tuple[str, str]:
     """Keep embedded source meshes under their actual prefab resource closure."""
     mesh_key = reference_key(mesh_asset)
-    paths = sorted(path for path, keys in containers.items() if mesh_key in keys)
+    path = container_paths.get(mesh_key)
     name = str(mesh_asset["Name"]).casefold()
-    if paths:
-        return f"{paths[0]}##{name}", "source_mesh_container"
-    exports = [require_object(value, "embedded source mesh export")
-               for value in cast(list[object], candidate.data["MeshExports"])]
-    if mesh_key[0] != reference_key(candidate.root)[0] or not any(
-        reference_key(require_object(row["Asset"], "embedded source mesh")) == mesh_key for row in exports
-    ):
+    if path is not None:
+        return f"{path}##{name}", "source_mesh_container"
+    if mesh_key[0] != reference_key(candidate.root)[0] or mesh_key not in candidate.source.exports:
         raise ValueError(f"Prefab external mesh requires an exact source container: prefab={candidate.path}, mesh={mesh_key}")
     return f"{candidate.path}##{name}", "prefab_embedded_asset"
 
@@ -253,6 +247,10 @@ def build_prefab_geometry_plan(
 
     candidates = prefab_candidates(manifests, frozenset(record.prefab_path.replace("\\", "/").casefold() for record in inventory.records))
     native_draws = native_undrawn_index(native_instances)
+    container_paths: dict[tuple[str, int], str] = {}
+    for path, keys in containers.items():
+        for asset_key in keys:
+            container_paths[asset_key] = min(container_paths.get(asset_key, path), path)
     hashes = {source.virtual_path: source.decoded_sha256 for source in inventory.sources}
     rows: list[PrefabGeometryRow] = []
     pending: list[PrefabGeometryPending] = []
@@ -272,17 +270,15 @@ def build_prefab_geometry_plan(
             pending.append({"source_key": record.key, "component": "prefab_geometry", "reason": "prefab_hierarchy_missing",
                             "detail": f"Exact SceneProbe GameObject root missing: prefab={record.prefab_path}"})
             continue
-        members = _root_members(candidate)
         try:
             lod_exclusions = _lod_exclusions(candidate)
         except ValueError as error:
             pending.append({"source_key": record.key, "component": "prefab_geometry", "reason": "prefab_lod_evidence_missing", "detail": str(error)})
             continue
         renderer_count = 0
-        for value in cast(list[object], candidate.data["Nodes"]):
-            node = require_object(value, "prefab node")
+        for node in candidate.nodes:
             owner = reference_key(node)
-            if owner not in members or node.get("RendererType") is None:
+            if node.get("RendererType") is None:
                 continue
             renderer_count += 1
             key = f"{record.key}/renderer/{owner[0]}:{owner[1]}"
@@ -316,7 +312,7 @@ def build_prefab_geometry_plan(
                 if mesh_key not in mesh_exports:
                     raise ValueError(f"Exact prefab source mesh OBJ missing: prefab={record.prefab_path}, mesh={mesh_key}")
                 mesh_asset, mesh_file = mesh_exports[mesh_key]
-                mesh_path, mesh_binding = _prefab_mesh_binding(candidate, mesh_asset, containers)
+                mesh_path, mesh_binding = _prefab_mesh_binding(candidate, mesh_asset, container_paths)
                 if "/effects/" in mesh_path:
                     raise UnsupportedPrefabRendererRole(f"Prefab effect mesh requires its separate renderer role: mesh={mesh_path}, owner={owner}")
                 category, _ = classify_entity(mesh_asset["Name"])
@@ -418,8 +414,8 @@ def validate_prefab_geometry_plan(plan: Mapping[str, object]) -> None:
     for key, record in placements.items():
         if record.get("source_sha256") != hashes.get(str(record.get("source_virtual_path"))) or record.get("snapshot_status") != SNAPSHOT_STATUS:
             raise ValueError(f"Prefab placement source SHA-256 or snapshot status differs: placement={key}")
-        if len(bytes.fromhex(str(record.get("raw_record_hex")))) != 96:
-            raise ValueError(f"Prefab placement must preserve its 96-byte source record: placement={key}")
+        if len(bytes.fromhex(str(record.get("raw_record_hex")))) not in DYNAMIC_MODEL_STRIDES:
+            raise ValueError(f"Prefab placement must preserve a supported source record: placement={key}")
         if "geometry_selection" in record:
             from endfield_scene_prefab_bounds import validate_prefab_selection_ownership
 
@@ -465,13 +461,8 @@ def validate_prefab_geometry_plan(plan: Mapping[str, object]) -> None:
         if node.get("RendererAsset") != row.get("renderer_asset") or reference_key(require_object(node["Mesh"], "prefab Mesh")) != reference_key(require_object(row["mesh_asset"], "prefab mesh asset")):
             raise ValueError(f"Prefab renderer or mesh differs from hierarchy: source_key={key}")
         if "mesh_resource_binding" in row:
-            containers: dict[str, set[tuple[str, int]]] = {}
-            for value in cast(list[object], candidate.data["Containers"]):
-                container = require_object(value, "prefab source container")
-                if container.get("Asset") is not None:
-                    containers.setdefault(str(container["Container"]).replace("\\", "/").casefold(), set()).add(
-                        reference_key(require_object(container["Asset"], "source container asset")))
-            path, binding = _prefab_mesh_binding(candidate, require_object(row["mesh_asset"], "source prefab mesh"), containers)
+            path, binding = _prefab_mesh_binding(
+                candidate, require_object(row["mesh_asset"], "source prefab mesh"), candidate.source.container_paths)
             if row.get("mesh_resource_binding") != binding or row.get("mesh_path") != path:
                 raise ValueError(f"Prefab mesh resource binding differs from its source container or embedded asset: source_key={key}")
         refs = cast(list[dict[str, object]], row["source_material_refs"])

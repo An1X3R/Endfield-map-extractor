@@ -28,9 +28,10 @@ def main(request_path: Path) -> None:
     cache_root = None if raw_cache_root is None else (
         request_path.parent / text(raw_cache_root, 'cache_root')).resolve()
     sys.path.insert(0, str(source('repository_src')))
+    from extractor_core.digests import sha256_path
     output = (request_path.parent / text(request['output'], 'output')).resolve()
     output.mkdir(parents=True, exist_ok=False)
-    source_hash = hashlib.sha256(blend.read_bytes()).hexdigest()
+    source_hash = sha256_path(blend)
     bpy.ops.wm.open_mainfile(filepath=str(blend), use_scripts=False, load_ui=False)
     bpy.context.preferences.filepaths.save_version = 0
     authoring_document = record(json.loads(authoring_path.read_text(encoding='utf-8-sig')), 'authoring document')
@@ -95,15 +96,16 @@ def main(request_path: Path) -> None:
         help_text.write(f"Source material expressions: select {material_controls['controller']} and edit _EmotionIndex (0 to 3) / _EmotionBlend (0 to 1).\n"
                         'These alter the source emotion atlas color only; tile meanings are not inferred.\n')
     from character_authoring_workspace import prepare_authoring_workspace, verify_authoring_workspace
-    from character_authoring_validation import character_invariants, material_signature_details
+    from character_authoring_validation import invariants_with_material_digest, material_signature_details
     workspace = prepare_authoring_workspace(authoring_request.source_audit.parent, authoring_request.animations)
-    current = character_invariants(tuple(report['source_meshes']))
+    details = material_signature_details()
+    current = invariants_with_material_digest(tuple(report['source_meshes']), details['sha256'])
     changed = tuple(key for key, value in report['preserved'].items()
                     if key != 'material_graph_static_inputs_and_drivers' and current[key] != value)
     if changed:
         raise AssertionError(f'Authoring workspace changed source data: fields={changed}')
     report['preserved'] = current
-    report['material_signature_details'] = material_signature_details()
+    report['material_signature_details'] = details
     report['authoring_workspace'] = workspace
     help_text.write('Select the armature or a skinned mesh, then open the 3D View sidebar > Endfield character workbench.\n'
                     'Body, Hands, Hair, Face, Ears, Tail, Clothing and Accessories expose source FK controls.\n'
@@ -121,14 +123,14 @@ def main(request_path: Path) -> None:
     report['source_sha256'] = source_hash
     report['authoring_request_sha256'] = hashlib.sha256(authoring_path.read_bytes()).hexdigest()
     bpy.ops.wm.save_as_mainfile(filepath=str(target))
-    report['blend_sha256'] = hashlib.sha256(target.read_bytes()).hexdigest()
+    report['blend_sha256'] = sha256_path(target)
     report['bytes'] = target.stat().st_size
     report['build_seconds'] = time.perf_counter()-started
     (output/'build_receipt.json').write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
     bpy.ops.wm.open_mainfile(filepath=str(target), use_scripts=False, load_ui=False)
     audit = verify_authoring(report)
     audit['authoring_workspace'] = verify_authoring_workspace(workspace)
-    if hashlib.sha256(blend.read_bytes()).hexdigest() != source_hash:
+    if sha256_path(blend) != source_hash:
         raise AssertionError('Read-only input character was modified')
     audit.update({'scripts_enabled_on_reopen': False, 'save_count': 1,
                   'completed_seconds': time.perf_counter()-started,

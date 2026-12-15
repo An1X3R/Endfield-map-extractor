@@ -317,7 +317,9 @@ def build_instances(
     ordered_cache: dict[tuple[tuple[str, int], ...], bpy.types.Material] = {}
     mesh_cache: dict[str, bpy.types.Mesh] = {}
     placements: list[tuple[bpy.types.Object, Matrix]] = []
-    prefab_nodes: dict[str, dict[tuple[str, int], Mapping[str, object]]] = {}
+    from blender_scene_effects import TransformIndex, index_transforms
+
+    prefab_nodes: dict[str, TransformIndex] = {}
     skipped: list[dict[str, object]] = []
     missing_texture_cache: dict[tuple[str, int], list[dict[str, object]]] = {}
     for row in rows:
@@ -430,8 +432,8 @@ def build_instances(
             manifest = row["scene_manifest"]
             if manifest not in prefab_nodes:
                 data = read_scene_manifest(resolve_export_path(Path(manifest)))
-                prefab_nodes[manifest] = {reference_key(node): {**node, "Parent": {
-                    **node["Parent"], "Source": node["Parent"]["Source"].casefold()}} for node in data["Nodes"]}
+                prefab_nodes[manifest] = index_transforms({reference_key(node): {**node, "Parent": {
+                    **node["Parent"], "Source": node["Parent"]["Source"].casefold()}} for node in data["Nodes"]})
             placements[-1] = (obj, _blender_matrix(_anchor_matrix(row["matrix"]) @ _owner_matrix_root_relative(
                 prefab_nodes[manifest], reference_key(row["prefab_root"]), reference_key(row["renderer_owner"]))))
             obj["endfield_prefab_geometry_source_key"] = row["source_key"]
@@ -573,6 +575,7 @@ def build_effect_previews(plan: Mapping[str, object], materials: dict[tuple[str,
 
 def _build_prepared_scene() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest-cache-root", type=Path)
     for name in ("plan", "output", "audit"):
         parser.add_argument("--" + name, type=Path, required=True)
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
@@ -580,6 +583,10 @@ def _build_prepared_scene() -> None:
         raise FileExistsError("Scene output and audit must be new files")
     if bpy.app.version < (4, 4, 0):
         raise RuntimeError("Portable scene materials require Blender 4.4 or newer")
+    if args.manifest_cache_root is not None:
+        from endfield_scene_io import configure_scene_manifest_cache
+
+        configure_scene_manifest_cache(args.manifest_cache_root)
     plan = load_scene_export_plan(args.plan)
     if "water_transport_lighting" in plan:
         pending_water = [row for row in plan["pending"]

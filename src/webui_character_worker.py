@@ -75,6 +75,7 @@ class CharacterCoordinator:
         self._capacity = threading.BoundedSemaphore(2)
         self._session = str(uuid4())
         self._threads: dict[str, threading.Thread] = {}
+        self._cancel_signals: dict[str, threading.Event] = {}
         self._closing = False
 
     def catalog(self) -> dict[str, object]:
@@ -226,6 +227,7 @@ class CharacterCoordinator:
             try:
                 thread.start()
             except RuntimeError as error:
+                self._threads.pop(job_id, None)
                 self._failure(job_id, error)
                 raise CharacterRequestError("Unable to start character worker; inspect its diagnostic ID") from error
             return _public_job(self._load(job_id))
@@ -240,33 +242,40 @@ class CharacterCoordinator:
 
     def cancel(self, job_id: str) -> dict[str, object]:
         with self._lock:
-            job = self.get(job_id)
+            record = self._load(job_id)
+            job = json_object(record["job"], "job")
             terminal = job["state"] in TERMINAL
-            if not terminal:
+            if not terminal and not job["cancel_requested"]:
                 changes: dict[str, object] = {"cancel_requested": True, "message": "已请求取消，正在清理角色工作进程"}
                 if job["state"] == "queued":
                     changes.update(state="cancelled", phase="cancelled", message="角色任务已取消")
-                self._update(job_id, changes)
+                self._save({**record, "job": {**job, **changes}})
+                signal = self._cancel_signals.get(job_id)
+                if signal is not None:
+                    signal.set()
             return {"format": "CharacterJobCancelAck/1", "job_id": job_id, "accepted": True,
                     "state": "already_terminal" if terminal else "accepted"}
 
-    def _check(self, job_id: str) -> None:
-        job = self.get(job_id)
+    @staticmethod
+    def _active_job(record: dict[str, object]) -> dict[str, object]:
+        job = json_object(record["job"], "job")
         if job["cancel_requested"] or job["state"] in {"cancelled", "failed"}:
             raise CharacterJobCancelled("Character job cancellation requested")
+        return job
 
     def _progress(self, job_id: str, stage: str, fraction: float, message: str) -> None:
         if not isinstance(stage, str) or type(fraction) not in (int, float) or not math.isfinite(fraction) or not 0 <= fraction <= 1:
             raise ValueError("Character progress requires a stage and finite fraction within [0, 1]")
         with self._lock:
-            self._check(job_id)
-            current = self.get(job_id)
+            record = self._load(job_id)
+            current = self._active_job(record)
             phase = stage if stage in PHASES else "preparing"
             labels = {"preparing": "正在准备角色资源", "extracting": "正在读取角色资源",
                       "building": "正在构建角色文件", "auditing": "正在核对角色交付文件"}
-            self._update(job_id, {"state": "running", "phase": phase,
-                                 "progress": max(float(cast(float, current["progress"])), min(0.99, fraction)),
-                                 "message": labels[phase]})
+            updated = {**current, "state": "running", "phase": phase, "message": labels[phase],
+                       "progress": max(float(cast(float, current["progress"])), min(0.99, fraction))}
+            if current["state"] not in TERMINAL and updated != current:
+                self._save({**record, "job": updated})
 
     def _failure(self, job_id: str, error: Exception) -> None:
         with self._lock:
@@ -284,11 +293,10 @@ class CharacterCoordinator:
 
     def _complete(self, job_id: str, output: Path, result: dict[str, object]) -> None:
         with self._lock:
-            self._check(job_id)
             current = self._load(job_id)
+            job = self._active_job(current)
             if output.resolve() != self._output_path(job_id, current):
                 raise CharacterRequestError("Character completion output differs from the selected folder")
-            job = json_object(current["job"], "job")
             marker = output / "INCOMPLETE"
             _write(output / "character_result.json", result)
             marker.unlink()
@@ -300,14 +308,24 @@ class CharacterCoordinator:
                 raise
 
     def _run(self, job_id: str) -> None:
+        signal = threading.Event()
+
+        def check_cancelled() -> None:
+            if signal.is_set():
+                raise CharacterJobCancelled("Character job cancellation requested")
+
         acquired = False
         try:
-            while not acquired:
-                self._check(job_id)
-                acquired = self._capacity.acquire(timeout=0.1)
-            self._check(job_id)
             with self._lock:
+                self._active_job(self._load(job_id))
+                self._cancel_signals[job_id] = signal
+            while not acquired:
+                check_cancelled()
+                acquired = self._capacity.acquire(timeout=0.1)
+            with self._lock:
+                check_cancelled()
                 record = self._load(job_id)
+                self._active_job(record)
                 kind = str(record["kind"])
                 canonical = json_object(record["canonical"], "canonical")
             output = self._output_path(job_id, record)
@@ -316,7 +334,7 @@ class CharacterCoordinator:
             marker.write_text(job_id, encoding="ascii")
             self._progress(job_id, "preparing", 0.01, "Prepare character resources")
             execute = self.service.prepare if kind == "preparation" else self.service.export
-            manifest = execute(canonical, output, lambda: self._check(job_id),
+            manifest = execute(canonical, output, check_cancelled,
                                lambda stage, fraction, message: self._progress(job_id, stage, fraction, message))
             self._progress(job_id, "auditing", 0.99, "Verify delivery")
             result = build_character_result(output, json_object(manifest, "manifest"), kind)
@@ -329,4 +347,5 @@ class CharacterCoordinator:
             if acquired:
                 self._capacity.release()
             with self._lock:
+                self._cancel_signals.pop(job_id, None)
                 self._threads.pop(job_id, None)

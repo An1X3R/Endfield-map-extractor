@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 import re
 import struct
@@ -13,6 +12,7 @@ from typing import Callable, Literal
 
 from . import flatbuffer as fb
 from . import vfs
+from .digests import sha256_bytes
 from .effects import (GROUP_HASH, MAIN_FILE, EffectDecodeError, _dynamic_inventory_qualifiers, _scene_inventory_sources,
                       _require_scene_inventory_sources, _require_static_only_scene, _resolve_hashes, _vector)
 from .lz4 import decompress_lz4_inv
@@ -136,6 +136,12 @@ class _RawDynamicSceneRendererInventory:
     references: tuple[DynamicEcsReference, ...]
     groups: tuple[DynamicRendererGroup, ...]
     records: tuple[_RawRenderer, ...]
+
+
+# Keep decoded inputs independent of the per-sector renderer selection.
+_RAW_RENDERER_CACHE = SceneSourceCacheSlot(
+    "raw-scene-renderers", _RawDynamicSceneRendererInventory, 1, _RENDERER_INVENTORY_CACHE.max_bytes,
+)
 
 
 def _read_source(root: Path, group: vfs.VfsGroup, item: vfs.VfsFile) -> tuple[bytes, str]:
@@ -309,7 +315,7 @@ def _read_raw_dynamic_scene_renderers(
             refs.extend(_main_references(data, item.file_name))
         except (EffectDecodeError, struct.error) as error:
             raise DynamicRendererDecodeError(f"Dynamic ECS main decode failed: path={item.file_name}, error={error}") from error
-        sources.append(DynamicRendererSource(item.file_name, digest, len(data), len(data), hashlib.sha256(data).hexdigest(), "main"))
+        sources.append(DynamicRendererSource(item.file_name, digest, len(data), len(data), sha256_bytes(data), "main"))
     selected: dict[int, dict[int, list[DynamicEcsReference]]] = {}
     for ref in refs:
         selected.setdefault(ref.chunk_id, {}).setdefault(ref.group_index, []).append(ref)
@@ -327,7 +333,7 @@ def _read_raw_dynamic_scene_renderers(
         if len(packed) < 4:
             raise DynamicRendererDecodeError(f"Dynamic ECS init compression header missing: path={item.file_name}")
         data = decompress_lz4_inv(packed[4:], struct.unpack_from("<I", packed)[0])
-        sources.append(DynamicRendererSource(item.file_name, digest, len(packed), len(data), hashlib.sha256(data).hexdigest(), "init"))
+        sources.append(DynamicRendererSource(item.file_name, digest, len(packed), len(data), sha256_bytes(data), "init"))
         for index, group_refs in sorted(selection.items()):
             try:
                 decoded_group, rows = _selected_group(data, item.file_name, chunk_id, segment, index, tuple(group_refs))
@@ -398,7 +404,10 @@ def read_dynamic_scene_renderers_for_bounds(
     sources = _scene_inventory_sources(root, hash_path, (scene,))
 
     def decode() -> DynamicSceneRendererInventory:
-        raw = _read_raw_dynamic_scene_renderers(root, hash_path, scene, check_cancelled)
+        raw = cached_scene_source_value(
+            _RAW_RENDERER_CACHE, sources, _dynamic_inventory_qualifiers((scene,), sources),
+            lambda: _read_raw_dynamic_scene_renderers(root, hash_path, scene, check_cancelled),
+        )
         selected = replace(raw, records=tuple(row for row in raw.records if _renderer_intersects_bounds(row, bounds)))
         result = _resolve_dynamic_scene_renderers(selected, hash_path, check_cancelled)
         _require_scene_inventory_sources(root, hash_path, (scene,), sources)

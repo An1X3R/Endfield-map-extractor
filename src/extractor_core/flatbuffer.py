@@ -5,6 +5,9 @@ from __future__ import annotations
 import struct
 
 
+DYNAMIC_MODEL_STRIDES = (96, 104)
+
+
 def u16(data: bytes, offset: int) -> int:
     return struct.unpack_from("<H", data, offset)[0]
 

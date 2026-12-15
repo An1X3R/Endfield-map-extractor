@@ -1,9 +1,13 @@
 """Run independent scanner processes and publish only fully verified ordered scans."""
 from __future__ import annotations
 
+from array import array
+from bisect import bisect_left
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait, FIRST_COMPLETED
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
+from itertools import islice
 import json
 import math
 import os
@@ -11,6 +15,7 @@ from pathlib import Path
 from queue import SimpleQueue
 from threading import Event
 import time
+from typing import TextIO
 
 from endfield_scene_capacity import available_physical_memory_bytes, system_memory_snapshot
 from endfield_scene_pipeline import ScenePipelineCancelled, SceneWorkerCleanupError
@@ -78,8 +83,39 @@ def scan_shards(start: int, end: int, workers: int) -> tuple[ScanShard, ...]:
                            start + (end - start) * (index + 1) // count) for index in range(count))
 
 
-def _complete(path: Path, shard: ScanShard, check_cancelled: Callable[[], None]) -> int:
-    """Require one terminal completion with exact range coverage and no errors."""
+def _balanced_shards(index: Path, start: int, end: int, workers: int,
+                     check_cancelled: Callable[[], None]) -> tuple[ScanShard, ...]:
+    """Balance bytes plus per-bundle overhead without changing scan order."""
+    ranges = scan_shards(start, end, workers)
+    if len(ranges) < 2 or end - start == len(ranges):
+        return ranges
+    costs: array[int] = array("Q", [0])
+    with index.open("rb") as stream:
+        stream.readline()
+        for row, line in enumerate(islice(stream, start, end), start + 2):
+            if row % 4096 == 0:
+                check_cancelled()
+            length = line.rsplit(b"\t", 1)[-1].strip()
+            if not length.isdigit():
+                raise ValueError(f"Invalid scanner length: path={index}, row={row}, value={length!r}")
+            costs.append(costs[-1] + int(length) + 64 * 1024)
+    check_cancelled()
+    if len(costs) != end - start + 1:
+        raise ValueError(f"Scanner index truncated: path={index}, start={start}, end={end}, rows={len(costs) - 1}")
+    cuts = [0]
+    for part in range(1, workers):
+        lower, upper = cuts[-1] + 1, end - start - (workers - part)
+        target = costs[-1] * part // workers
+        cut = bisect_left(costs, target, lower, upper)
+        if cut > lower and target - costs[cut - 1] < costs[cut] - target:
+            cut -= 1
+        cuts.append(cut)
+    cuts.append(end - start)
+    return tuple(ScanShard(start + left, start + right) for left, right in zip(cuts, cuts[1:]))
+
+
+def _merge_shard(path: Path, shard: ScanShard, output: TextIO, check_cancelled: Callable[[], None]) -> int:
+    """Copy payloads while validating the completion record and exact range."""
     last: dict[str, object] = {}
     complete = False
     payloads = 0
@@ -94,7 +130,9 @@ def _complete(path: Path, shard: ScanShard, check_cancelled: Callable[[], None])
             if value["kind"] == "error":
                 raise ValueError(f"Scanner bundle failed: path={path}, record={value}")
             complete = value["kind"] == "complete"
-            payloads += value["kind"] not in ("progress", "complete")
+            if value["kind"] not in ("progress", "complete"):
+                output.write(line.rstrip("\r\n") + "\n")
+                payloads += 1
     if (not complete or type(last.get("failed")) is not int or last["failed"] != 0
             or type(last.get("scanned")) is not int or last["scanned"] != shard.end
             or type(last.get("matches")) is not int or last["matches"] != payloads):
@@ -105,18 +143,15 @@ def _complete(path: Path, shard: ScanShard, check_cancelled: Callable[[], None])
 
 def _merge(paths: tuple[Path, ...], shards: tuple[ScanShard, ...], target: Path,
            check_cancelled: Callable[[], None]) -> None:
-    matches = sum(_complete(path, shard, check_cancelled) for path, shard in zip(paths, shards, strict=True))
-    with target.open("x", encoding="utf-8", newline="\n") as output:
-        for path in paths:
-            with path.open(encoding="utf-8-sig") as stream:
-                for number, line in enumerate(stream, 1):
-                    if number % 4096 == 0:
-                        check_cancelled()
-                    if json.loads(line)["kind"] not in ("progress", "complete"):
-                        output.write(line.rstrip("\r\n") + "\n")
-        output.write(json.dumps({"kind": "complete", "scanned": shards[-1].end if shards else 0,
-                                 "failed": 0, "matches": matches}) + "\n")
-    check_cancelled()
+    with ExitStack() as cleanup:
+        with target.open("x", encoding="utf-8", newline="\n") as output:
+            cleanup.callback(target.unlink, missing_ok=True)
+            matches = sum(_merge_shard(path, shard, output, check_cancelled)
+                          for path, shard in zip(paths, shards, strict=True))
+            output.write(json.dumps({"kind": "complete", "scanned": shards[-1].end if shards else 0,
+                                     "failed": 0, "matches": matches}) + "\n")
+        check_cancelled()
+        cleanup.pop_all()
 
 
 def _read_flushed_errors(path: Path, position: int, fragment: bytes,
@@ -148,7 +183,7 @@ def run_scanner_shards(scanner: Path, index: Path, work: Path, log: Path,
     targets = (work / "bundle_candidates.jsonl", work / "bundle_cab_inventory.jsonl", work / "performance.json")
     if any(path.exists() for path in targets) or log.exists() or (work / "shards").exists():
         raise FileExistsError(f"Scanner requires a fresh work/log destination: work={work}, log={log}")
-    shards = scan_shards(start, end, capacity.workers)
+    shards = _balanced_shards(index, start, end, capacity.workers, check_cancelled)
     work.mkdir(parents=True, exist_ok=True)
     log.parent.mkdir(parents=True, exist_ok=True)
     (work / "shards").mkdir()
@@ -181,8 +216,6 @@ def run_scanner_shards(scanner: Path, index: Path, work: Path, log: Path,
 
         observe(command, directory / "console.log", directory / "temp", check_shard,
                 lambda row: queue.put((number, row)))
-        for name in ("providers.jsonl", "cabs.jsonl"):
-            _complete(directory / name, shard, worker_check)
         report = read_json(directory / "performance.json")
         if report.get("format") != "EndfieldHelperPerformanceReport/1" or report.get("status") != "complete":
             raise ValueError(f"Scanner performance receipt is incomplete: {directory}")

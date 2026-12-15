@@ -16,6 +16,7 @@ from blender_scene_effect_materials import make_mesh_effect_material
 from blender_scene_effect_meshes import _vertex_colors, _vertex_uv1
 from blender_scene_effects import _anchor_matrix, _blender_matrix, _owner_matrix_root_relative
 from blender_scene_materials import apply_emission_mask, create_material
+from endfield_scene_io import read_scene_manifest
 from endfield_scene_material_contract import load_catalog, reference_key, require_object, resolve_export_path
 
 
@@ -138,7 +139,7 @@ def build_spline_preview(input_path: Path, collection: bpy.types.Collection,
     nodes: dict[tuple[str, int], Mapping[str, object]] = {}
     exports: dict[tuple[str, int], tuple[Path, Mapping[str, object]]] = {}
     for path in paths:
-        manifest = require_object(json.loads(path.read_text(encoding="utf-8-sig")), "source manifest")
+        manifest = require_object(read_scene_manifest(path), "source manifest")
         for value in _array(manifest.get("Nodes"), "Nodes"):
             node = require_object(value, "source node")
             parent = require_object(node.get("Parent"), "source node parent")

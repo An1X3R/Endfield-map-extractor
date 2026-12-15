@@ -3,14 +3,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-import hashlib
 from pathlib import Path
 import sqlite3
 
-from endfield_character_cache import CharacterDataCache, CharacterSourceChangedError, source_stamp
+from endfield_character_cache import CharacterDataCache, CharacterSourceChangedError, listed_source_stamp, source_stamp
 from endfield_scene_discovery import observe_helper
 from endfield_scene_resources import validate_scan
 from endfield_scene_scanner import run_scanner_shards, scan_index_rows, scanner_capacity
+from extractor_core.digests import sha256_stream
 from extractor_core.resources import extract_bootstrap_metadata, build_resource_database, write_bundle_scan_index
 from extractor_core.vfs_overlay import vfs_source_roots
 
@@ -45,15 +45,22 @@ def verify_game_source(game: Path, expected: list[dict[str, object]], check_canc
     check_cancelled()
 
 
-def game_source_stamps(game: Path) -> list[dict[str, object]]:
-    """Include VFS chunks as well as headers so an in-place game update invalidates readiness."""
+def game_vfs_sources(game: Path) -> tuple[Path, ...]:
+    """Enumerate each group once, including both installed layers."""
     vfs = game / "Endfield_Data/StreamingAssets/VFS"
-    paths = sorted((path for root in vfs_source_roots(vfs)
-                    for pattern in ("*/*.blc", "*/*.chk") for path in root.glob(pattern)),
-                   key=lambda path: str(path).casefold())
+    paths = [path for root in vfs_source_roots(vfs) for path in root.glob("*/*")
+             if path.suffix.casefold() in (".blc", ".chk")]
     if not paths:
         raise FileNotFoundError(f"Character VFS source groups are absent: {vfs}")
-    return [asdict(source_stamp(path)) for path in (game / "Endfield.exe", *paths)]
+    return tuple(sorted(paths, key=lambda path: str(path).casefold()))
+
+
+def game_source_stamps(game: Path) -> list[dict[str, object]]:
+    """Retain file identity and timestamps without resolving every sibling path again."""
+    paths = game_vfs_sources(game)
+    parents = {group: group.resolve() for group in {path.parent for path in paths}}
+    return [asdict(source_stamp(game / "Endfield.exe")),
+            *(asdict(listed_source_stamp(parents[path.parent] / path.name)) for path in paths)]
 
 
 def prepare_character_sources(
@@ -89,7 +96,7 @@ def prepare_character_sources(
             identity = dict(connection.execute("SELECT key, value FROM meta"))
         for field, path in (("manifest_sha256", metadata["manifest"]), ("string_path_hash_sha256", metadata["main_paths"])):
             with path.open("rb") as stream:
-                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+                actual = sha256_stream(stream)
             if str(identity.get(field, "")).casefold() != actual:
                 raise ValueError(f"Configured reusable resource index belongs to different game data: field={field}")
         if identity.get("format") != "EndfieldResourceDB/1":

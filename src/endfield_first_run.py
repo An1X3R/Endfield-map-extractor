@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,8 +19,9 @@ import sys
 import traceback
 from typing import Any, Callable
 
-from audit_endfield_map_layers import audit as audit_map_layers
-from build_endfield_map_layers import BuildConfig, build_all
+from audit_endfield_map_layers import audit as audit_map_layers, audit_written_layers
+from build_endfield_map_layers import BuildConfig, build_with_instance_receipts
+from endfield_map_layer_contract import sha256_file
 from endfield_runtime_config import (
     ConfigurationError,
     configured_path,
@@ -33,10 +33,8 @@ from extractor_core import (
     build_instance_database,
     build_resource_database,
     build_unresolved_asset_database,
-    extract_candidate_bundles,
     extract_terrain_surface,
     extract_bootstrap_metadata,
-    read_bundle_candidate_names_by_map,
     read_bundle_closure_names_by_map,
     write_bundle_scan_index,
 )
@@ -90,14 +88,6 @@ def automatic_asset_upgrade_needed(
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest().upper()
 
 
 def descriptor(path: Path) -> dict[str, Any]:
@@ -934,6 +924,7 @@ def run() -> int:
         }
         map_layer_outputs = state["steps"]["map_layers"]["outputs"] if step_done("map_layers") else {}
         map_layers_current = map_layer_outputs.get("assetDatabaseSha256") == asset_database_hashes
+        instance_receipts: dict[str, str] = {}
         if step_done("map_layers") and map_layers_current:
             stage_root = Path(state["steps"]["map_layers"]["outputs"]["root"])
             manifest = json.loads((stage_root / "region_map_layer_manifest.json").read_text(encoding="utf-8"))
@@ -941,7 +932,7 @@ def run() -> int:
         else:
             stage_root = next_available(Path(execution_plan["stageBase"]))
             emitter.emit("map_layers", 0.0, "Building bootstrap map-layer dataset")
-            build_summary = build_all(
+            build_summary, instance_receipts = build_with_instance_receipts(
                 BuildConfig(
                     output_root=stage_root,
                     export_root=export_root,
@@ -976,7 +967,8 @@ def run() -> int:
             audit_report = state["steps"]["map_layer_audit"]["outputs"]["audit"]
         else:
             emitter.emit("audit", 0.0, "Auditing bootstrap map-layer dataset")
-            audit_payload = audit_map_layers(stage_root, verify_source_hashes=True)
+            audit_payload = (audit_written_layers(stage_root, instance_receipts) if instance_receipts
+                             else audit_map_layers(stage_root, verify_source_hashes=True))
             if audit_payload.get("status") != "passed":
                 raise FirstRunError("Bootstrap map-layer audit failed; inspect the preserved report and outputs.")
             stage_audit_path = stage_root / "full_audit.json"
@@ -1141,6 +1133,8 @@ def run() -> int:
             deferred_capabilities.append("scene_discovery")
         completion_status = "completed" if not deferred_capabilities else "completed_with_deferred_helpers"
         state["status"] = completion_status
+        state.pop("error", None)
+        state.pop("traceback", None)
         state["completedAt"] = utc_now()
         save_state()
         report = {

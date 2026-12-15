@@ -15,7 +15,7 @@ import unittest
 
 from endfield_scene_discovery import observe_helper
 from endfield_scene_export import _run_observed_scene_process
-from endfield_scene_scanner import Emit, ScannerCapacity, ScanShard, _merge, run_scanner_shards, scan_shards
+from endfield_scene_scanner import Emit, ScannerCapacity, ScanShard, _balanced_shards, _merge, run_scanner_shards, scan_shards
 from tests.test_endfield_scene_export import ProcessCancelled, process_is_running
 
 
@@ -24,6 +24,17 @@ def no_cancel() -> None:
 
 
 class ScannerMergeTests(unittest.TestCase):
+    def test_skewed_lengths_keep_absolute_nonempty_ranges(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "skew.tsv"
+            path.write_text("logical_name\tchunk_path\toffset\tlength\n" + "".join(
+                f"row\tchunk\t0\t{size}\n" for size in (2, 8_000_000, 1, 1, 1, 1, 1, 1)
+            ), encoding="utf-8")
+            self.assertEqual(_balanced_shards(path, 1, 7, 4, no_cancel),
+                             (ScanShard(1, 2), ScanShard(2, 3), ScanShard(3, 4), ScanShard(4, 7)))
+            with self.assertRaisesRegex(ValueError, "index truncated"):
+                _balanced_shards(path, 0, 9, 2, no_cancel)
+
     def test_empty_scan_completes_without_starting_a_helper(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -172,7 +183,7 @@ class NativeScannerTests(unittest.TestCase):
             root = Path(temporary)
             with index.open(encoding="utf-8-sig") as stream:
                 rows = [line.rstrip("\r\n") for line in islice(stream, 2049)]
-            rows[1] = "invalid first index row"
+            rows[1] = "invalid first index row\t42"
             broken = root / "broken.tsv"
             broken.write_text("\n".join(rows) + "\n", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "exited with code 1"):

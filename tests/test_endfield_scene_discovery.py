@@ -79,6 +79,27 @@ class SceneDiscoveryCheckpointTests(unittest.TestCase):
             self.assertIsNone(outputs)
             self.assertEqual(f"output_changed:{artifact.resolve()}", reason)
 
+    def test_batched_checkpoint_preserves_order_and_checks_each_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkpoint, work = stage_work(root, "probe")
+            paths = tuple(work / str(i % 2) / f"{i}.bin" for i in range(132))
+            for index, path in enumerate(paths):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(index.to_bytes(2, "little"))
+            outputs = {"root": str(work.resolve())}
+            complete_checkpoint(checkpoint, "v1", outputs, paths, no_cancel)
+            rows = json.loads(checkpoint.read_bytes())["artifacts"]
+            self.assertEqual([str(path.resolve()) for path in paths], [row["path"] for row in rows])
+            self.assertEqual((outputs, "verified"), read_checkpoint(checkpoint, "v1", no_cancel))
+            paths[-1].write_bytes(b"zz")
+            self.assertEqual((None, f"output_changed:{paths[-1].resolve()}"),
+                             read_checkpoint(checkpoint, "v1", no_cancel))
+            outside = root / "outside.bin"
+            outside.write_bytes(b"xx")
+            with self.assertRaisesRegex(ValueError, "escapes its stage"):
+                complete_checkpoint(checkpoint, "v1", outputs, (*paths, outside), no_cancel)
+
     def test_checkpoint_rejects_scanner_descriptor_detached_from_artifact(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

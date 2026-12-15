@@ -1,16 +1,18 @@
 """Persist immutable character source indexes under an explicitly owned cache root."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 from typing import TypedDict
 from uuid import uuid4
 
+from extractor_core.digests import sha256_blocks
 from extractor_core.resources import BundleClosureMetadata
 
 
@@ -59,11 +61,22 @@ class _ClosureCounts(TypedDict):
 def source_stamp(path: Path) -> CharacterSourceStamp:
     """Return the canonical path and all stable filesystem identity fields."""
     source = path.expanduser().resolve()
-    if not source.is_file():
+    return _stamp(source, source.stat())
+
+
+def listed_source_stamp(source: Path) -> CharacterSourceStamp:
+    """Read a directory entry with its exact name and an already resolved parent."""
+    status = source.lstat()
+    if stat.S_ISLNK(status.st_mode) or getattr(status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return source_stamp(source)
+    return _stamp(source, status)
+
+
+def _stamp(source: Path, status: os.stat_result) -> CharacterSourceStamp:
+    if not stat.S_ISREG(status.st_mode):
         raise FileNotFoundError(f"Character cache source file is missing: path={source}")
-    stat = source.stat()
     return CharacterSourceStamp(
-        str(source), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns,
+        str(source), status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns,
     )
 
 
@@ -241,20 +254,21 @@ class CharacterDataCache:
         if cached is not None:
             return cached
         before = source_stamp(source)
-        digest = hashlib.sha256()
-        total = 0
         try:
             with source.open("rb") as stream:
-                while chunk := stream.read(4 * 1024 * 1024):
-                    check_cancelled()
-                    digest.update(chunk)
-                    total += len(chunk)
+                def checked_blocks() -> Iterator[bytes]:
+                    while chunk := stream.read(4 * 1024 * 1024):
+                        check_cancelled()
+                        yield chunk
+
+                digest = sha256_blocks(checked_blocks())
+                total = stream.tell()
         except OSError as error:
             raise OSError(f"Cannot hash character source: path={source}: {error}") from error
         after = source_stamp(source)
         if before != after or total != after.bytes:
             raise CharacterSourceChangedError(f"Character input changed while hashing: path={source}")
-        result = CharacterSourceFingerprint(before, digest.hexdigest())
+        result = CharacterSourceFingerprint(before, digest)
         self.remember_fingerprint(source, schema, result)
         return result
 

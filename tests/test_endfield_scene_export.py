@@ -167,14 +167,16 @@ class PreflightReuseTests(unittest.TestCase):
         self.assertTrue(_can_reuse_preflight_plan(canonical, batches))
         with _scene_export_io_session(canonical, batches) as session:
             self.assertEqual(_SOURCE_CACHE_BYTE_BUDGET, session.source_cache_byte_budget)
-            self.assertEqual(frozenset({"scene-manifest-index", "dynamic-scene-renderers"}),
+            self.assertEqual(frozenset({"scene-manifest-index", "dynamic-scene-renderers", "raw-scene-renderers",
+                                        "scene-spatial-selection-v2", "scene-selection-instances"}),
                              session.bypassed_source_cache_slots)
 
         other_selection = {**canonical, "selection_bounds": {**bounds, "xmax": 256.0}}
         self.assertFalse(_can_reuse_preflight_plan(other_selection, batches))
         with _scene_export_io_session(other_selection, batches) as session:
             self.assertEqual(_SOURCE_CACHE_BYTE_BUDGET, session.source_cache_byte_budget)
-            self.assertEqual(frozenset(), session.bypassed_source_cache_slots)
+            self.assertEqual(frozenset({"dynamic-scene-renderers", "scene-spatial-selection-v2"}),
+                             session.bypassed_source_cache_slots)
 
         multiple = {"batch_mode": "per_sector", "bounds": {**bounds, "xmax": 256.0}}
         batches = scene_batches(multiple)
@@ -182,7 +184,8 @@ class PreflightReuseTests(unittest.TestCase):
         self.assertFalse(_can_reuse_preflight_plan(multiple, batches))
         with _scene_export_io_session(multiple, batches) as session:
             self.assertEqual(_SOURCE_CACHE_BYTE_BUDGET, session.source_cache_byte_budget)
-            self.assertEqual(frozenset(), session.bypassed_source_cache_slots)
+            self.assertEqual(frozenset({"dynamic-scene-renderers", "scene-spatial-selection-v2"}),
+                             session.bypassed_source_cache_slots)
 
     def test_copies_validated_plan_and_sidecars_without_changing_source(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

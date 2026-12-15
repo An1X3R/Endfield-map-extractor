@@ -164,12 +164,13 @@ class PersistentDynamicRendererCacheTests(unittest.TestCase):
     def test_bounded_selection_retains_crossing_source_footprints(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             game, path_hash, _cache = _write_vfs(Path(directory), ((_MAIN, _main()), (_INIT, _init())))
-            selected = read_dynamic_scene_renderers_for_bounds(game, path_hash, "map01", (99998., 99999.5, -1., 1.), _check_cancelled)
+            with scene_io_session():
+                selected = read_dynamic_scene_renderers_for_bounds(game, path_hash, "map01", (99998., 99999.5, -1., 1.), _check_cancelled)
+                outside = read_dynamic_scene_renderers_for_bounds(game, path_hash, "map01", (99998., 99999., -1., 1.), _check_cancelled)
             self.assertEqual(1, len(selected.records))
             self.assertEqual(100000., selected.records[0].matrix[12])
-            outside = read_dynamic_scene_renderers_for_bounds(game, path_hash, "map01", (99998., 99999., -1., 1.), _check_cancelled)
             self.assertEqual((), outside.records)
-            self.assertEqual(selected.sources, outside.sources)
+            self.assertIs(selected.sources, outside.sources)
             self.assertEqual(selected.groups, outside.groups)
 
     def test_unknown_hash_outside_selection_stays_strict_in_selected_and_full_reads(self) -> None:

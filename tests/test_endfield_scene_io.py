@@ -28,6 +28,7 @@ from endfield_scene_io import (
     single_scene_plan_io_session,
 )
 from endfield_scene_resources import describe_file
+from endfield_scene_effects_plan import prefab_source
 
 
 def source_document(path: Path, value: int) -> None:
@@ -56,8 +57,10 @@ class SceneIoTests(unittest.TestCase):
                     self.assertIsInstance(document, dict)
                     self.assertEqual(list(expected), list(document))
                     self.assertEqual(0, session.statistics()["manifest_section_reads"])
+                    self.assertEqual(0, session.statistics()["retained_manifest_bytes"])
                     self.assertEqual("EndfieldSceneProbe/1", document["Format"])
                     self.assertEqual(1, session.statistics()["manifest_section_reads"])
+                    self.assertEqual(len(b'"EndfieldSceneProbe/1"'), session.statistics()["retained_manifest_bytes"])
                     self.assertIs(document, read_scene_manifest(source))
                     self.assertIsNone(document.get("Optional"))
                     self.assertEqual("missing", document.get("Absent", "missing"))
@@ -77,6 +80,23 @@ class SceneIoTests(unittest.TestCase):
                     self.assertEqual({**expected, "extra": 1}, document | {"extra": 1})
                     self.assertEqual({"extra": 1, **expected}, {"extra": 1} | document)
                     self.assertEqual(4, session.statistics()["manifest_section_reads"])
+
+    def test_prefab_index_lives_only_as_long_as_its_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, scene_io_session() as session:
+            root = Path(directory)
+            source = root / "manifest.json"
+            source.write_text('{"Nodes":[],"Particles":{"Pairs":[]}}', encoding="utf-8")
+            configure_scene_manifest_cache(root / "cache")
+            data = read_scene_manifest(source)
+            self.assertIsInstance(data, dict)
+            index = prefab_source(data)
+            self.assertEqual(0, session.statistics()["manifest_section_reads"])
+            self.assertFalse(index.hierarchy.nodes)
+            self.assertFalse(index.owner_pairs)
+            self.assertIs(index, prefab_source(read_scene_manifest(source)))
+            session.invalidate()
+            self.assertIsNot(index, prefab_source(read_scene_manifest(source)))
+            self.assertIsNot(index, prefab_source(data))
 
     def test_sectioned_manifest_rejects_source_changes_before_lazy_read(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

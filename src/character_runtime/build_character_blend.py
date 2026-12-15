@@ -390,11 +390,12 @@ def attach_frozen_skin_modes(layout: Callable[[bpy.types.NodeTree], None]) -> di
 
 
 def packed_image_records(images: tuple[bpy.types.Image, ...]) -> list[dict[str, object]]:
+    from extractor_core.digests import sha256_bytes
     rows = []
     for image in images:
         if image.packed_file is None or not image.has_data:
             raise ValueError('Source image is missing packed pixels: ' + image.name)
-        rows.append({'name': image.name, 'sha256': hashlib.sha256(image.packed_file.data).hexdigest(),
+        rows.append({'name': image.name, 'sha256': sha256_bytes(image.packed_file.data),
                      'dimensions': list(image.size), 'color_space': image.colorspace_settings.name,
                      'alpha_mode': image.alpha_mode})
     return rows
@@ -464,7 +465,19 @@ def main(args: argparse.Namespace) -> None:
             raise FileNotFoundError('Required character build input absent: ' + name + '/' + str(path))
     validate_profile_shader_identities(args.profile, args.shader_identities)
     sys.path.insert(0, str(args.repository_src))
-    from blender_scene_materials import layout_shader_node_tree
+    from blender_scene_materials import layout_shader_node_tree as arrange_tree
+
+    # Coalesce layout requests until a consumer needs the finished graph.
+    pending_layouts: dict[int, bpy.types.NodeTree] = {}
+
+    def layout_shader_node_tree(tree: bpy.types.NodeTree) -> None:
+        pending_layouts[tree.as_pointer()] = tree
+
+    def flush_layouts() -> None:
+        for pending in pending_layouts.values():
+            arrange_tree(pending)
+        pending_layouts.clear()
+
     io_path(args.output_dir).mkdir(parents=True)
     stage_times: dict[str, float] = {}
     mark = time.perf_counter()
@@ -500,13 +513,18 @@ def main(args: argparse.Namespace) -> None:
         from character_authoring import apply_authoring, copy_original_table, read_authoring_request
         mark = time.perf_counter()
         authoring_request = read_authoring_request(args.authoring_request)
+        flush_layouts()
         authoring = apply_authoring(authoring_request, None)
         authoring['original_table'] = copy_original_table(authoring_request, args.output_dir)
         stage_times['optional_authoring'] = time.perf_counter() - mark
     refresh()
+    mark = time.perf_counter()
     for tree in bpy.data.node_groups:
         if tree.bl_idname == 'ShaderNodeTree':
             layout_shader_node_tree(tree)
+    # Weather copies the dry source trees and retains their layout.
+    flush_layouts()
+    stage_times['shader_layout'] = time.perf_counter() - mark
     if weather_input is not None:
         weather_controls = make_weather_controls_from_per_draw(
             weather_input.source, WeatherOverride(0.0, (0.0, 0.0, 0.0, 0.0), 0.0), layout_shader_node_tree)
@@ -550,6 +568,9 @@ def main(args: argparse.Namespace) -> None:
         fur_curves_snow = attach_profile_fur_curves(
             fur_curves_profile, args.source_dir, args.profile, weather_controls, layout_shader_node_tree)
     stage_times['optional_fur_curves_snow'] = time.perf_counter() - mark
+    mark = time.perf_counter()
+    flush_layouts()
+    stage_times['shader_layout'] += time.perf_counter() - mark
     mark = time.perf_counter()
     shadows = attach_source_shadows(args)
     stage_times['source_live_shadow_bridge'] = time.perf_counter() - mark
@@ -602,9 +623,10 @@ def main(args: argparse.Namespace) -> None:
             for name in shadows['source_visibility']}
     output = args.output_dir / 'character.blend'
     if authoring is not None:
-        from character_authoring_validation import character_invariants, material_signature_details
-        authoring['preserved'] = character_invariants(tuple(authoring['source_meshes']))
-        authoring['material_signature_details'] = material_signature_details()
+        from character_authoring_validation import invariants_with_material_digest, material_signature_details
+        details = material_signature_details()
+        authoring['preserved'] = invariants_with_material_digest(tuple(authoring['source_meshes']), details['sha256'])
+        authoring['material_signature_details'] = details
     mark = time.perf_counter()
     bpy.ops.wm.save_as_mainfile(filepath=extended_path(output))
     if not io_path(output).is_file() or io_path(output).stat().st_size == 0:

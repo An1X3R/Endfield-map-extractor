@@ -6,12 +6,14 @@ import json
 import math
 from pathlib import Path
 import struct
+from typing import NamedTuple
 
 import bpy
 from mathutils import Matrix, Quaternion, Vector
 
 from blender_build_map02_chunk_20260727 import import_obj, unity_matrix
 from blender_scene_effect_vertex_offset import apply_material_vertex_offset, UnsupportedVertexOffset
+from endfield_scene_io import read_scene_manifest
 from endfield_scene_material_contract import resolve_export_path
 from extractor_core.particle_curves import UnsupportedParticleCurve, parse_minmax_curve
 from extractor_core.particle_mesh_geometry import load_particle_shape_geometry
@@ -80,29 +82,42 @@ def _node_trs(node: Mapping[str, object]) -> Matrix:
     return Matrix.LocRotScale(Vector(position), Quaternion((w, x, y, z)), Vector(scale))
 
 
-def _owner_nodes(nodes: Mapping[tuple[str, int], Mapping[str, object]], root: tuple[str, int],
-                 owner: tuple[str, int]) -> tuple[Mapping[str, object], ...]:
-    chain: list[Mapping[str, object]] = []
-    seen: set[tuple[str, int]] = set()
-    transform_to_node: dict[tuple[str, int], tuple[str, int]] = {}
+_Key = tuple[str, int]
+_Nodes = Mapping[_Key, Mapping[str, object]]
+
+
+class TransformIndex(NamedTuple):
+    nodes: _Nodes
+    transforms: Mapping[_Key, _Key]
+
+
+def index_transforms(nodes: _Nodes) -> TransformIndex:
+    transform_to_node: dict[_Key, _Key] = {}
     for key, node in nodes.items():
         transform = _integer(_field(node, "TransformPathId", "Node"), "Node.TransformPathId")
         transform_to_node[(key[0], transform)] = key
+    return TransformIndex(nodes, transform_to_node)
+
+
+def _owner_nodes(nodes: _Nodes | TransformIndex, root: _Key, owner: _Key) -> tuple[Mapping[str, object], ...]:
+    chain: list[Mapping[str, object]] = []
+    seen: set[_Key] = set()
+    index = nodes if isinstance(nodes, TransformIndex) else index_transforms(nodes)
     current = owner
     while True:
         if current in seen:
             raise ValueError(f"Prefab transform cycle: owner={owner}, repeated={current}")
         seen.add(current)
-        node = nodes.get(current)
+        node = index.nodes.get(current)
         if node is None:
             raise ValueError(f"Prefab GameObject missing from Nodes: owner={owner}, node={current}")
         chain.append(node)
         if current == root:
             break
         parent = _source_key(_field(node, "Parent", "Node"), "Node.Parent")
-        if parent not in transform_to_node:
+        if parent not in index.transforms:
             raise ValueError(f"Prefab parent transform missing: owner={owner}, parent={parent}")
-        current = transform_to_node[parent]
+        current = index.transforms[parent]
     return tuple(reversed(chain))
 
 
@@ -113,7 +128,7 @@ def _owner_matrix(nodes: Mapping[tuple[str, int], Mapping[str, object]], root: t
     return matrix
 
 
-def _owner_matrix_root_relative(nodes: Mapping[tuple[str, int], Mapping[str, object]],
+def _owner_matrix_root_relative(nodes: _Nodes | TransformIndex,
                                 root: tuple[str, int], owner: tuple[str, int]) -> Matrix:
     """Place a child under a DynamicStreaming anchor that replaces prefab root TRS."""
     matrix = Matrix.Identity(4)
@@ -264,11 +279,10 @@ def _particle_mesh_aligned(name: str, particles: tuple[SnapshotParticle, ...], m
     mesh = bpy.data.meshes.new(name)
     mesh.from_pydata(vertices, [], faces)
     mesh.update()
-    uv = mesh.uv_layers.new(name="UVMap")
-    colors = mesh.color_attributes.new(name="EF_FX_COLOR", type="FLOAT_COLOR", domain="CORNER")
+    mesh.uv_layers.new(name="UVMap")
+    mesh.color_attributes.new(name="EF_FX_COLOR", type="FLOAT_COLOR", domain="CORNER")
     _particle_custom_attributes(mesh, particles)
     uv = mesh.uv_layers["UVMap"]
-    colors = mesh.color_attributes["EF_FX_COLOR"]
     coordinates = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
     for index, polygon in enumerate(mesh.polygons):
         u0, v0, u1, v1 = particles[index].uv_rect
@@ -319,8 +333,8 @@ def _trail_mesh(name: str, particles: tuple[SnapshotParticle, ...], matrix: Matr
     mesh = bpy.data.meshes.new(name)
     mesh.from_pydata(vertices, [], faces)
     mesh.update()
-    uv = mesh.uv_layers.new(name="UVMap")
-    colors = mesh.color_attributes.new(name="EF_FX_COLOR", type="FLOAT_COLOR", domain="CORNER")
+    mesh.uv_layers.new(name="UVMap")
+    mesh.color_attributes.new(name="EF_FX_COLOR", type="FLOAT_COLOR", domain="CORNER")
     uv = mesh.uv_layers["UVMap"]
     for index, polygon in enumerate(mesh.polygons):
         for corner, loop_index in enumerate(polygon.loop_indices):
@@ -430,11 +444,10 @@ def _particle_mesh_instances(name: str, particles: tuple[SnapshotParticle, ...],
     mesh = bpy.data.meshes.new(name)
     mesh.from_pydata(vertices, [], faces)
     mesh.update()
-    uv = mesh.uv_layers.new(name="UVMap")
-    colors = mesh.color_attributes.new(name="EF_FX_COLOR", type="FLOAT_COLOR", domain="CORNER")
+    mesh.uv_layers.new(name="UVMap")
+    mesh.color_attributes.new(name="EF_FX_COLOR", type="FLOAT_COLOR", domain="CORNER")
     _particle_custom_attributes(mesh, particles)
     uv = mesh.uv_layers["UVMap"]
-    colors = mesh.color_attributes["EF_FX_COLOR"]
     for index, polygon in enumerate(mesh.polygons):
         u0, v0, u1, v1 = face_rects[index]
         for corner, loop_index in enumerate(polygon.loop_indices):
@@ -449,26 +462,32 @@ def _particle_mesh_instances(name: str, particles: tuple[SnapshotParticle, ...],
     return mesh
 
 
-def _belongs_to_root(nodes: Mapping[tuple[str, int], Mapping[str, object]],
-                     root: tuple[str, int], owner: tuple[str, int]) -> bool:
-    transform_to_node = {(key[0], _integer(_field(node, "TransformPathId", "Node"), "Node.TransformPathId")): key
-                         for key, node in nodes.items()}
+def _belongs_to_root(nodes: _Nodes | TransformIndex, root: _Key, owner: _Key) -> bool:
+    index = nodes if isinstance(nodes, TransformIndex) else index_transforms(nodes)
     current = owner
     seen: set[tuple[str, int]] = set()
-    while current in nodes:
+    while current in index.nodes:
         if current == root:
             return True
         if current in seen:
             raise ValueError(f"Prefab transform cycle: owner={owner}, repeated={current}")
         seen.add(current)
-        parent = _source_key(_field(nodes[current], "Parent", "Node"), "Node.Parent")
-        if parent not in transform_to_node:
+        parent = _source_key(_field(index.nodes[current], "Parent", "Node"), "Node.Parent")
+        if parent not in index.transforms:
             return False
-        current = transform_to_node[parent]
+        current = index.transforms[parent]
     return False
 
 
-def _components(manifest: Mapping[str, object], root: tuple[str, int]) -> tuple[Mapping[tuple[str, int], Mapping[str, object]], tuple[tuple[Mapping[str, object], Mapping[str, object], tuple[str, int]], ...]]:
+_Pairs = tuple[tuple[Mapping[str, object], Mapping[str, object], _Key], ...]
+
+
+def _components(manifest: Mapping[str, object], root: _Key) -> tuple[_Nodes, _Pairs]:
+    index, pairs = _indexed_components(manifest, root)
+    return index.nodes, pairs
+
+
+def _indexed_components(manifest: Mapping[str, object], root: _Key) -> tuple[TransformIndex, _Pairs]:
     node_values = _field(manifest, "Nodes", "Manifest")
     if not isinstance(node_values, list):
         raise ValueError("Manifest.Nodes must be an array")
@@ -484,12 +503,13 @@ def _components(manifest: Mapping[str, object], root: tuple[str, int]) -> tuple[
     systems = {_typed_source_key(_field(_record(item, "System"), "Asset", "System"), "ParticleSystem", "System.Asset"): _record(item, "System") for item in system_values}
     renderers = {_typed_source_key(_field(_record(item, "Renderer"), "Asset", "Renderer"), "ParticleSystemRenderer", "Renderer.Asset"): _record(item, "Renderer") for item in renderer_values}
     joined: list[tuple[Mapping[str, object], Mapping[str, object], tuple[str, int]]] = []
+    index = index_transforms(nodes)
     for item in pair_values:
         pair = _record(item, "Pair")
         system_key = _typed_source_key(_field(pair, "System", "Pair"), "ParticleSystem", "Pair.System")
         renderer_key = _typed_source_key(_field(pair, "Renderer", "Pair"), "ParticleSystemRenderer", "Pair.Renderer")
         owner = _typed_source_key(_field(pair, "GameObject", "Pair"), "GameObject", "Pair.GameObject")
-        if not _belongs_to_root(nodes, root, owner):
+        if not _belongs_to_root(index, root, owner):
             continue
         if system_key not in systems or renderer_key not in renderers:
             raise ValueError(f"Particle pair targets missing: system={system_key}, renderer={renderer_key}")
@@ -499,7 +519,7 @@ def _components(manifest: Mapping[str, object], root: tuple[str, int]) -> tuple[
             if target != owner or _field(pointer, "ResolutionStatus", f"{kind}.GameObject") != "resolved":
                 raise ValueError(f"Particle owner pointer does not match pair: kind={kind}, pairOwner={owner}, pointer={target}")
         joined.append((systems[system_key], renderers[renderer_key], owner))
-    return nodes, tuple(joined)
+    return index, tuple(joined)
 
 
 def build_scene_effects(effect_instances: Sequence[Mapping[str, object]], collection: bpy.types.Collection,
@@ -514,8 +534,7 @@ def build_scene_effects(effect_instances: Sequence[Mapping[str, object]], collec
         raise ValueError("A snapshot camera object is required for camera-facing particles")
     audit: list[dict[str, object]] = []
     manifests: dict[Path, Mapping[str, object]] = {}
-    components: dict[tuple[Path, tuple[str, int]], tuple[Mapping[tuple[str, int], Mapping[str, object]],
-                                                     tuple[tuple[Mapping[str, object], Mapping[str, object], tuple[str, int]], ...]]] = {}
+    components: dict[tuple[Path, _Key], tuple[TransformIndex, _Pairs]] = {}
     mesh_templates: dict[tuple[Path, tuple[str, int]], tuple[bpy.types.Mesh, ...]] = {}
     remaining = max_particle_objects
     for instance_index, value in enumerate(effect_instances):
@@ -536,13 +555,13 @@ def build_scene_effects(effect_instances: Sequence[Mapping[str, object]], collec
                           "reason": "Effect SceneProbe manifest was not extracted"})
             continue
         if manifest_path not in manifests:
-            manifests[manifest_path] = _record(json.loads(manifest_path.read_text(encoding="utf-8-sig")), "Manifest")
+            manifests[manifest_path] = _record(read_scene_manifest(manifest_path), "Manifest")
         manifest = manifests[manifest_path]
         root = _typed_source_key(_field(instance, "prefab_root", "EffectInstance"), "GameObject", "EffectInstance.prefab_root")
         component_key = (manifest_path, root)
         if component_key not in components:
-            components[component_key] = _components(manifest, root)
-        nodes, pairs = components[component_key]
+            components[component_key] = _indexed_components(manifest, root)
+        node_index, pairs = components[component_key]
         particle_section = _record(_field(manifest, "Particles", "Manifest"), "Manifest.Particles")
         component_diagnostics = _field(particle_section, "Diagnostics", "Particles")
         if not isinstance(component_diagnostics, list):
@@ -551,7 +570,7 @@ def build_scene_effects(effect_instances: Sequence[Mapping[str, object]], collec
             diagnostic = _record(item, "ParticleDiagnostic")
             owner = _typed_source_key(_field(diagnostic, "GameObject", "ParticleDiagnostic"),
                                       "GameObject", "ParticleDiagnostic.GameObject")
-            if _belongs_to_root(nodes, root, owner):
+            if _belongs_to_root(node_index, root, owner):
                 audit.append({"entity_id": entity_id, "status": "particle_component_diagnostic",
                               "owner_source": owner[0], "owner_path_id": owner[1],
                               "code": _field(diagnostic, "Code", "ParticleDiagnostic"),
@@ -587,7 +606,7 @@ def build_scene_effects(effect_instances: Sequence[Mapping[str, object]], collec
                 continue
             try:
                 unity_world = _particle_world_matrix(
-                    anchor @ _owner_matrix_root_relative(nodes, root, owner), nodes[owner],
+                    anchor @ _owner_matrix_root_relative(node_index, root, owner), node_index.nodes[owner],
                     _integer(_field(system, "ScalingMode", "System"), "System.ScalingMode"))
                 world = _blender_matrix(unity_world)
                 local_gravity = _system_gravity_local(gravity_world_unity, unity_world, system)

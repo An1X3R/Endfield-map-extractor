@@ -6,8 +6,9 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
-from endfield_scene_io import read_scene_manifest
+from endfield_scene_io import read_scene_manifest, scene_manifest_index
 from typing import TYPE_CHECKING, Mapping, NamedTuple, TypedDict, cast
 
 from endfield_scene_material_contract import (
@@ -60,12 +61,158 @@ class EffectPlanResult:
     selected_count: int
 
 
+_NodeKey = tuple[str, int]
+_Node = dict[str, object]
+
+
+class _Hierarchy(NamedTuple):
+    nodes: Mapping[_NodeKey, _Node]
+    transforms: Mapping[_NodeKey, _NodeKey]
+    positions: Mapping[_NodeKey, int]
+    children: Mapping[_NodeKey, list[_NodeKey]]
+
+
+@dataclass(frozen=True)
+class _PrefabSource:
+    """Share lazy indexes across the roots of one immutable scene manifest."""
+
+    data: dict[str, object]
+
+    @cached_property
+    def container_paths(self) -> Mapping[_NodeKey, str]:
+        paths: dict[_NodeKey, str] = {}
+        for value in _array(self.data["Containers"], "prefab containers"):
+            row = require_object(value, "prefab source container")
+            if row.get("Asset") is not None:
+                key = reference_key(require_object(row["Asset"], "source container asset"))
+                path = str(row["Container"]).replace("\\", "/").casefold()
+                paths[key] = min(paths.get(key, path), path)
+        return paths
+
+    @cached_property
+    def hierarchy(self) -> _Hierarchy:
+        nodes: dict[_NodeKey, _Node] = {}
+        transforms: dict[_NodeKey, _NodeKey] = {}
+        for value in _array(self.data["Nodes"], "FX Nodes"):
+            node = require_object(value, "FX node")
+            key = reference_key(node)
+            transform = node.get("TransformPathId")
+            if type(transform) is not int:
+                raise ValueError(f"FX node TransformPathId missing: asset={key}")
+            nodes[key] = node
+            transforms[key[0], transform] = key
+        parents: dict[_NodeKey, _NodeKey] = {}
+        children: dict[_NodeKey, list[_NodeKey]] = {}
+        for key, node in nodes.items():
+            pointer = _asset(node.get("Parent"), "FX node Parent")
+            parent = transforms.get(reference_key(pointer)) if pointer["PathId"] else None
+            if parent is not None:
+                parents[key] = parent
+                children.setdefault(parent, []).append(key)
+        checked: set[_NodeKey] = set()
+        for start in parents:
+            if start in checked:
+                continue
+            path: set[_NodeKey] = set()
+            current = start
+            while current in parents and current not in checked:
+                if current in path:
+                    raise ValueError(f"FX prefab transform cycle: asset={current}")
+                path.add(current)
+                current = parents[current]
+            checked.update(path)
+        return _Hierarchy(nodes, transforms, {key: i for i, key in enumerate(nodes)}, children)
+
+    @cached_property
+    def mesh_bounds(self) -> Mapping[_NodeKey, _Node]:
+        return _asset_index(self.data.get("MeshBounds"), "MeshBounds")
+
+    @cached_property
+    def exports(self) -> Mapping[_NodeKey, _Node]:
+        return _asset_index(self.data.get("MeshExports"), "MeshExports")
+
+    @cached_property
+    def particles(self) -> _Node:
+        return require_object(self.data["Particles"], "FX Particles")
+
+    @cached_property
+    def systems(self) -> Mapping[_NodeKey, _Node]:
+        return _asset_index(self.particles["Systems"], "FX Systems")
+
+    @cached_property
+    def renderers(self) -> Mapping[_NodeKey, _Node]:
+        return _asset_index(self.particles["Renderers"], "FX Renderers")
+
+    @cached_property
+    def owner_pairs(self) -> Mapping[_NodeKey, list[tuple[int, _Node]]]:
+        pairs: dict[_NodeKey, list[tuple[int, _Node]]] = {}
+        for index, value in enumerate(_array(self.particles["Pairs"], "FX Pairs")):
+            pair = require_object(value, "FX pair")
+            owner = reference_key(_asset(pair.get("GameObject"), "FX pair GameObject"))
+            pairs.setdefault(owner, []).append((index, pair))
+        return pairs
+
+    @cached_property
+    def owner_components(self) -> Mapping[_NodeKey, list[_Node]]:
+        components: dict[_NodeKey, list[_Node]] = {}
+        for field in ("Systems", "Renderers"):
+            for value in _array(self.particles[field], f"FX Particles.{field}"):
+                component = require_object(value, f"FX particle {field}")
+                pointer = component.get("GameObject")
+                if pointer is not None:
+                    target = require_object(pointer, "FX particle owner").get("Target")
+                    owner = reference_key(_asset(target, "FX particle owner Target"))
+                    components.setdefault(owner, []).append(component)
+        return components
+
+    @cached_property
+    def lod_groups(self) -> Mapping[_NodeKey, list[tuple[int, _Node]]]:
+        groups: dict[_NodeKey, list[tuple[int, _Node]]] = {}
+        for i, value in enumerate(_array(self.data.get("LodGroups"), "LodGroups")):
+            group = require_object(value, "prefab LODGroup")
+            key = reference_key(require_object(group["GameObject"], "LODGroup owner"))
+            groups.setdefault(key, []).append((i, group))
+        return groups
+
+
+def prefab_source(data: dict[str, object]) -> _PrefabSource:
+    return scene_manifest_index(data, _PrefabSource)
+
+
+def _asset_index(values: object, label: str) -> dict[_NodeKey, _Node]:
+    return {reference_key(require_object(row["Asset"], label)): row
+            for value in _array(values, label) for row in [require_object(value, label)]}
+
+
 @dataclass(frozen=True)
 class _PrefabCandidate:
     path: str
     root: EffectAsset
     manifest: Path
-    data: dict[str, object]
+    source: _PrefabSource
+
+    @property
+    def data(self) -> dict[str, object]:
+        return self.source.data
+
+    @cached_property
+    def members(self) -> frozenset[_NodeKey]:
+        graph = self.source.hierarchy
+        root = reference_key(self.root)
+        if root not in graph.nodes:
+            raise ValueError(f"FX prefab root node missing: path={self.path}, asset={root}")
+        pending = [root]
+        members: set[_NodeKey] = set()
+        while pending:
+            key = pending.pop()
+            members.add(key)
+            pending.extend(graph.children.get(key, ()))
+        return frozenset(members)
+
+    @cached_property
+    def nodes(self) -> tuple[_Node, ...]:
+        graph = self.source.hierarchy
+        return tuple(graph.nodes[key] for key in sorted(self.members, key=graph.positions.__getitem__))
 
 
 class _MaterialIssue(NamedTuple):
@@ -137,7 +284,7 @@ def observed_effect_prefabs_from_catalog(
     textures: Mapping[tuple[str, int], tuple[Path, str]],
 ) -> frozenset[str]:
     """Check prefab dependencies using this caller's freshly validated catalog."""
-    return _observed_effect_candidates(_candidates(manifests), materials, textures)
+    return _observed_effect_candidates(_candidates(manifests, None), materials, textures)
 
 
 def observed_requested_effect_prefabs(
@@ -145,9 +292,8 @@ def observed_requested_effect_prefabs(
     materials: Mapping[tuple[str, int], MaterialRecord],
     textures: Mapping[tuple[str, int], tuple[Path, str]],
 ) -> frozenset[str]:
-    """Check only requested prefab dependencies after indexing all source candidates."""
-    candidates = {path: rows for path, rows in _candidates(manifests).items() if path in requested}
-    return _observed_effect_candidates(candidates, materials, textures)
+    """Check the particle sections of manifests containing requested prefabs."""
+    return _observed_effect_candidates(_candidates(manifests, requested), materials, textures)
 
 
 def _observed_effect_candidates(
@@ -187,121 +333,62 @@ def _observed_effect_candidates(
     return frozenset(observed)
 
 
-def _candidates(manifests: tuple[Path, ...]) -> dict[str, list[_PrefabCandidate]]:
+def _candidates(manifests: tuple[Path, ...], requested: frozenset[str] | None) -> dict[str, list[_PrefabCandidate]]:
     result: dict[str, list[_PrefabCandidate]] = {}
+    if requested is not None and not requested:
+        return result
     for path in manifests:
         data = _manifest(path)
-        if not _particle_schema(data, path):
-            continue
+        source: _PrefabSource | None = None
         for value in _array(data["Containers"], f"{path}.Containers"):
             row = require_object(value, "FX container")
+            name = row.get("Container")
+            normalized = name.replace("\\", "/").casefold() if isinstance(name, str) else ""
+            if requested is not None and normalized not in requested:
+                continue
             asset_value = row.get("Asset")
             if asset_value is None:
                 continue
             asset = _asset(asset_value, "FX container Asset")
             if asset["Type"] != "GameObject":
                 continue
-            name = row.get("Container")
-            if not isinstance(name, str) or not name:
+            if not normalized:
                 raise ValueError(f"FX GameObject container requires a path: manifest={path}")
-            normalized = name.replace("\\", "/").casefold()
-            result.setdefault(normalized, []).append(_PrefabCandidate(normalized, asset, path, data))
+            if source is None:
+                if not _particle_schema(data, path):
+                    break
+                source = prefab_source(data)
+            result.setdefault(normalized, []).append(_PrefabCandidate(normalized, asset, path, source))
     return result
 
 
-def _root_pairs(candidate: _PrefabCandidate) -> tuple[tuple[dict[str, object], dict[str, object]], ...]:
-    nodes = _array(candidate.data["Nodes"], f"{candidate.manifest}.Nodes")
-    parent_by_transform: dict[tuple[str, int], tuple[str, int] | None] = {}
-    transform_by_game_object: dict[tuple[str, int], tuple[str, int]] = {}
-    for value in nodes:
-        node = require_object(value, "FX node")
-        key = reference_key(node)
-        transform_id = node.get("TransformPathId")
-        if type(transform_id) is not int:
-            raise ValueError(f"FX node TransformPathId must be integer: manifest={candidate.manifest}, asset={key}")
-        transform = (key[0], transform_id)
-        parent = _asset(node.get("Parent"), "FX node Parent")
-        parent_by_transform[transform] = reference_key(parent) if parent["PathId"] != 0 else None
-        transform_by_game_object[key] = transform
-    root_key = reference_key(candidate.root)
-    root_transform = transform_by_game_object.get(root_key)
-    if root_transform is None:
-        raise ValueError(f"FX prefab root node missing: path={candidate.path}, asset={root_key}")
-    particles = require_object(candidate.data["Particles"], "FX Particles")
-    systems = {reference_key(require_object(row, "FX system")["Asset"]): require_object(row, "FX system")
-               for row in _array(particles["Systems"], "FX Systems")}
-    renderers = {reference_key(require_object(row, "FX renderer")["Asset"]): require_object(row, "FX renderer")
-                 for row in _array(particles["Renderers"], "FX Renderers")}
-    selected: list[tuple[dict[str, object], dict[str, object]]] = []
-    for value in _array(particles["Pairs"], "FX Pairs"):
-        pair = require_object(value, "FX pair")
-        game_object = _asset(pair.get("GameObject"), "FX pair GameObject")
-        transform = transform_by_game_object.get(reference_key(game_object))
-        ancestors: set[tuple[str, int]] = set()
-        while transform is not None and transform not in ancestors:
-            if transform == root_transform:
-                system = _asset(pair.get("System"), "FX pair System")
-                renderer = _asset(pair.get("Renderer"), "FX pair Renderer")
-                if reference_key(system) not in systems or reference_key(renderer) not in renderers:
-                    raise ValueError(f"FX pair has no matching system/renderer: path={candidate.path}, pair={pair}")
-                selected.append((systems[reference_key(system)], renderers[reference_key(renderer)]))
-                break
-            ancestors.add(transform)
-            transform = parent_by_transform.get(transform)
+def _root_pairs(candidate: _PrefabCandidate) -> tuple[tuple[_Node, _Node], ...]:
+    source = candidate.source
+    systems = source.systems
+    renderers = source.renderers
+    pairs = (row for key in candidate.members for row in source.owner_pairs.get(key, ()))
+    selected: list[tuple[_Node, _Node]] = []
+    # Particle ordering is part of the export even when owners span several subtrees.
+    for _, pair in sorted(pairs, key=lambda row: row[0]):
+        system = reference_key(_asset(pair.get("System"), "FX pair System"))
+        renderer = reference_key(_asset(pair.get("Renderer"), "FX pair Renderer"))
+        if system not in systems or renderer not in renderers:
+            raise ValueError(f"FX pair has no matching system/renderer: path={candidate.path}, pair={pair}")
+        selected.append((systems[system], renderers[renderer]))
     return tuple(selected)
 
 
-def _root_members(candidate: _PrefabCandidate) -> frozenset[tuple[str, int]]:
-    nodes = [require_object(value, "FX node") for value in _array(candidate.data["Nodes"], "FX Nodes")]
-    by_key = {reference_key(node): node for node in nodes}
-    transforms: dict[tuple[str, int], tuple[str, int]] = {}
-    for key, node in by_key.items():
-        path_id = node.get("TransformPathId")
-        if type(path_id) is not int:
-            raise ValueError(f"FX node TransformPathId missing: asset={key}, manifest={candidate.manifest}")
-        transforms[(key[0], path_id)] = key
-    root = reference_key(candidate.root)
-    if root not in by_key:
-        raise ValueError(f"FX prefab root node missing: path={candidate.path}, asset={root}")
-
-    def belongs(key: tuple[str, int]) -> bool:
-        seen: set[tuple[str, int]] = set()
-        while key in by_key:
-            if key == root:
-                return True
-            if key in seen:
-                raise ValueError(f"FX prefab transform cycle: asset={key}, manifest={candidate.manifest}")
-            seen.add(key)
-            parent = _asset(by_key[key].get("Parent"), "FX node Parent")
-            key = transforms.get(reference_key(parent), ("", 0))
-        return False
-
-    return frozenset(key for key in by_key if belongs(key))
-
-
-def _root_mesh_nodes(candidate: _PrefabCandidate) -> tuple[dict[str, object], ...]:
-    members = _root_members(candidate)
-    return tuple(node for value in _array(candidate.data["Nodes"], "FX Nodes")
-                 if (node := require_object(value, "FX node")).get("RendererType") == "MeshRenderer"
-                 and reference_key(node) in members)
+def _root_mesh_nodes(candidate: _PrefabCandidate) -> tuple[_Node, ...]:
+    return tuple(node for node in candidate.nodes if node.get("RendererType") == "MeshRenderer")
 
 
 def _unpaired_particle_components(candidate: _PrefabCandidate,
                                   pairs: tuple[tuple[dict[str, object], dict[str, object]], ...]) -> bool:
-    members = _root_members(candidate)
-    particles = require_object(candidate.data["Particles"], "FX Particles")
     paired = {reference_key(require_object(component.get("Asset"), "FX paired component"))
               for pair in pairs for component in pair}
-    for field in ("Systems", "Renderers"):
-        for value in _array(particles[field], f"FX Particles.{field}"):
-            component = require_object(value, f"FX particle {field}")
-            pointer = component.get("GameObject")
-            if pointer is None:
-                continue
-            owner = _asset(require_object(pointer, "FX particle owner").get("Target"), "FX particle owner Target")
-            if reference_key(owner) in members and reference_key(_asset(component.get("Asset"), "FX particle Asset")) not in paired:
-                return True
-    return False
+    owners = candidate.source.owner_components
+    return any(reference_key(_asset(component.get("Asset"), "FX particle Asset")) not in paired
+               for key in candidate.members for component in owners.get(key, ()))
 
 
 def _mesh_issues(candidate: _PrefabCandidate, nodes: tuple[dict[str, object], ...],
@@ -309,14 +396,10 @@ def _mesh_issues(candidate: _PrefabCandidate, nodes: tuple[dict[str, object], ..
                  textures: Mapping[tuple[str, int], tuple[Path, str]]) -> tuple[_MaterialIssue, ...]:
     if not nodes:
         return ()
-    exports = {reference_key(_asset(require_object(value, "FX mesh export").get("Asset"), "FX mesh export Asset")):
-               require_object(value, "FX mesh export")
-               for value in _array(candidate.data.get("MeshExports"), "FX MeshExports")}
+    exports = candidate.source.exports
     issues: list[_MaterialIssue] = []
-    members = _root_members(candidate)
-    for value in _array(candidate.data["Nodes"], "FX Nodes"):
-        member = require_object(value, "FX node")
-        if reference_key(member) in members and type(member.get("GameObjectActive")) is not bool:
+    for member in candidate.nodes:
+        if type(member.get("GameObjectActive")) is not bool:
             issues.append(_MaterialIssue("mesh_component_schema_missing",
                                          f"GameObject activity flag missing: owner={reference_key(member)}"))
     for node in nodes:
@@ -534,20 +617,16 @@ def build_effect_plan(
     textures: Mapping[tuple[str, int], tuple[Path, str]],
 ) -> EffectPlanResult:
     """Select half-open FX anchors and preserve each distinct source record."""
-    candidates = _candidates(manifests)
+    selected = tuple((record, record.prefab_path.replace("\\", "/").casefold()) for record in inventory.records
+                     if bounds["xmin"] <= record.position[0] < bounds["xmax"]
+                     and bounds["zmin"] <= record.position[2] < bounds["zmax"])
+    required = frozenset(path for _, path in selected)
+    candidates = _candidates(manifests, required)
     source_md5 = {source.virtual_path: source.data_md5 for source in inventory.sources}
     rows: list[EffectInstance] = []
     pending: list[EffectPending] = []
-    required: set[str] = set()
     seen_ids: set[int] = set()
-    selected_count = 0
-    for record in inventory.records:
-        x, _, z = record.position
-        if not (bounds["xmin"] <= x < bounds["xmax"] and bounds["zmin"] <= z < bounds["zmax"]):
-            continue
-        selected_count += 1
-        prefab_path = record.prefab_path.replace("\\", "/").casefold()
-        required.add(prefab_path)
+    for record, prefab_path in selected:
         entity_id = -(int.from_bytes(hashlib.sha256(record.key.encode("utf-8")).digest()[:8], "big")
                       & ((1 << 63) - 1))
         if entity_id in seen_ids:
@@ -626,4 +705,4 @@ def build_effect_plan(
                          "matrix_space": "dynamic_effect_anchor", "component_kind": kind})
         except ValueError as error:
             add_pending("particle_component_invalid", f"path={prefab_path}, manifest={candidate.manifest}; {error}")
-    return EffectPlanResult(tuple(rows), tuple(pending), tuple(sorted(required)), selected_count)
+    return EffectPlanResult(tuple(rows), tuple(pending), tuple(sorted(required)), len(selected))

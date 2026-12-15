@@ -502,7 +502,10 @@ class CharacterDurableTests(unittest.TestCase):
     def test_full_error_is_private_and_public_progress_is_monotonic(self) -> None:
         job_id = self.store("running", self.worker._session)
         self.worker._progress(job_id, "extracting", 0.8, "F:/private/tool/output")
+        self.worker._progress(job_id, "extracting", 0.8, "Repeated internal progress")
+        self.worker._progress(job_id, "extracting", 0.2, "Out of order")
         self.worker._progress(job_id, "building", 0.2, "F:/private/tool/output")
+        self.assertEqual(self.worker.events(job_id, 0, 10)["next_after"], 2)
         self.assertEqual(self.worker.get(job_id)["progress"], 0.8)
         self.worker._failure(job_id, RuntimeError("F:/private/native/evidence.dll"))
         public = self.worker.get(job_id)

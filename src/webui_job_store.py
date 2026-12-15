@@ -11,11 +11,13 @@ import json
 import os
 import re
 import tempfile
+import time
+from array import array
 from functools import wraps
 from threading import RLock
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Concatenate, Mapping, ParamSpec, TypeVar
+from typing import Any, Callable, Concatenate, Mapping, NamedTuple, ParamSpec, TypeVar
 
 from webui_export_contract_v2 import make_event, new_job_record, validate_transition
 
@@ -34,11 +36,24 @@ def synchronized(method: Callable[Concatenate["JobStore", P], R]) -> Callable[Co
     return locked
 
 
+class _EventIndex(NamedTuple):
+    path: Path
+    stamp: tuple[int, int, int, int]
+    offsets: array[int]
+
+
+def _event_stamp(path: Path) -> tuple[int, int, int, int]:
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
 class JobStore:
     def __init__(self, root: Path | str) -> None:
         self.root = Path(root).expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self._io_lock = RLock()
+        self._recent_events: _EventIndex | None = None
+        self._cancel_revision: int = 0
 
     def _job_dir(self, job_id: str) -> Path:
         job_id = str(job_id)
@@ -72,14 +87,38 @@ class JobStore:
             raise FileNotFoundError(path)
         return json.loads(path.read_text(encoding="utf-8"))
 
+    def _event_offsets(self, path: Path) -> array[int]:
+        """Index one active log. A restart or external change rebuilds it from disk."""
+        try:
+            stamp = _event_stamp(path)
+        except FileNotFoundError:
+            return array("Q")
+        previous = self._recent_events
+        if previous is not None and previous.path == path and previous.stamp == stamp:
+            return previous.offsets
+        offsets: array[int] = array("Q")
+        position = 0
+        with path.open("rb") as stream:
+            for line in stream:
+                if line.strip():
+                    row: object = json.loads(line)
+                    if not isinstance(row, dict) or row.get("sequence") != len(offsets) + 1:
+                        raise ValueError(f"Invalid event sequence: path={path}, offset={position}, expected={len(offsets) + 1}")
+                    offsets.append(position)
+                position += len(line)
+        self._recent_events = _EventIndex(path, stamp, offsets)
+        return offsets
+
     def _event(self, job: Mapping[str, Any], message: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         events_path = self._events_path(str(job["job_id"]))
-        sequence = 1
-        if events_path.is_file():
-            sequence += sum(1 for line in events_path.read_text(encoding="utf-8").splitlines() if line.strip())
+        offsets = self._event_offsets(events_path)
+        sequence = len(offsets) + 1
         event = make_event(str(job["job_id"]), sequence, str(job["state"]), str(job["phase"]), float(job["progress"]), message, payload)
-        with events_path.open("a", encoding="utf-8", newline="\n") as stream:
-            stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+        with events_path.open("ab") as stream:
+            position = stream.tell()
+            stream.write((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
+        offsets.append(position)
+        self._recent_events = _EventIndex(events_path, _event_stamp(events_path), offsets)
         return event
 
     @synchronized
@@ -100,16 +139,13 @@ class JobStore:
     @synchronized
     def events(self, job_id: str, after_sequence: int = 0) -> list[dict[str, Any]]:
         path = self._events_path(job_id)
-        if not path.is_file():
+        offsets = self._event_offsets(path)
+        start = max(0, int(after_sequence))
+        if start >= len(offsets):
             return []
-        result = []
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            event = json.loads(line)
-            if int(event.get("sequence", 0)) > int(after_sequence):
-                result.append(event)
-        return result
+        with path.open("rb") as stream:
+            stream.seek(offsets[start])
+            return [json.loads(line) for line in stream if line.strip()]
 
     @synchronized
     def log(self, job_id: str, message: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -164,6 +200,7 @@ class JobStore:
             return job
         marker = self._job_dir(job_id) / "cancel.request"
         marker.write_text(datetime.now(timezone.utc).isoformat() + "\n", encoding="ascii")
+        self._cancel_revision += 1
         job["cancel_requested"] = True
         job["updated_at"] = datetime.now(timezone.utc).isoformat()
         self._write_json(self._job_path(job_id), job)
@@ -173,6 +210,24 @@ class JobStore:
     @synchronized
     def cancel_requested(self, job_id: str) -> bool:
         return (self._job_dir(job_id) / "cancel.request").is_file()
+
+    def cancellation_probe(self, job_id: str) -> Callable[[], bool]:
+        """Check local requests immediately and poll external markers at most every 50 ms."""
+        deadline: float = 0.0
+        revision: int = -1
+
+        def requested() -> bool:
+            nonlocal deadline, revision
+            now: float = time.monotonic()
+            current: int = self._cancel_revision
+            if revision == current and now < deadline:
+                return False
+            if self.cancel_requested(job_id):
+                return True
+            revision, deadline = current, now + 0.05
+            return False
+
+        return requested
 
     @synchronized
     def complete(self, job_id: str, result: Mapping[str, Any]) -> dict[str, Any]:

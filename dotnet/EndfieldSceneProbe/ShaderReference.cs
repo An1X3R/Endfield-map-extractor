@@ -6,8 +6,20 @@ internal static partial class Program
 {
     private static AssetRef ReadShaderReference(Object shader)
     {
-        // Endfield's current shader layout is described by its serialized type tree.
-        var fields = shader.ToType();
+        // The streamed program after m_ParsedForm can use a different layout.
+        // Only the complete material metadata is needed for a shader reference.
+        var nodes = shader.serializedType?.m_Type?.m_Nodes
+            ?? throw new InvalidDataException($"SHADER_TYPE_TREE_MISSING source={shader.assetsFile.fileName} pathId={shader.m_PathID}");
+        var program = nodes.FindIndex(node => node.m_Level == 1 && node.m_Name == "m_EnableShaderLODStreaming");
+        var metadataOnly = program > 0 && nodes.Take(program).Where(node => node.m_Level == 1)
+            .Select(node => node.m_Name).SequenceEqual(new[] { "m_Name", "m_ParsedForm" });
+        var fields = metadataOnly
+            ? TypeTreeHelper.ReadType(new TypeTree { m_Nodes = nodes.GetRange(0, program) }, shader.reader)
+            : shader.ToType();
+        var bytesRead = shader.reader.Position - shader.reader.byteStart;
+        if (metadataOnly && (bytesRead <= 0 || bytesRead >= shader.byteSize))
+            throw new InvalidDataException(
+                $"SHADER_METADATA_EXTENT_INVALID source={shader.assetsFile.fileName} pathId={shader.m_PathID} bytes={bytesRead} total={shader.byteSize}");
         if (fields?["m_ParsedForm"] is not OrderedDictionary parsed ||
             parsed["m_Name"] is not string name || string.IsNullOrWhiteSpace(name))
             throw new InvalidDataException(

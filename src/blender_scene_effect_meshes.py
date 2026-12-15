@@ -6,13 +6,15 @@ import json
 import math
 import struct
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Mapping, NamedTuple, Sequence
 
 import bpy
 
 from blender_build_map02_chunk_20260727 import import_obj, unity_matrix
 from blender_scene_effect_materials import make_missing_mesh_uv1_reference
 from blender_scene_effect_vertex_offset import apply_material_vertex_offset, UnsupportedVertexOffset
+from blender_scene_effects import TransformIndex, index_transforms
+from endfield_scene_io import read_scene_manifest
 from endfield_scene_material_contract import mesh_material_requires_uv1, reference_key, resolve_export_path
 
 
@@ -37,10 +39,16 @@ def _asset(value: object, kind: str, context: str) -> tuple[str, int]:
     return source.casefold(), path_id
 
 
-def _activity(nodes: Mapping[tuple[str, int], Mapping[str, object]], root: tuple[str, int],
+def _parent_key(value: object) -> tuple[str, int]:
+    parent = _record(value, "MeshRenderer FX parent")
+    if parent.get("Type") not in ("Transform", "RectTransform"):
+        raise ValueError(f"MeshRenderer FX parent is not a transform: value={parent}")
+    return reference_key(parent)
+
+
+def _activity(index: TransformIndex, root: tuple[str, int],
               owner: tuple[str, int]) -> bool | None:
-    transforms = {(key[0], node["TransformPathId"]): key for key, node in nodes.items()
-                  if type(node.get("TransformPathId")) is int}
+    nodes, transforms = index
     current = owner
     seen: set[tuple[str, int]] = set()
     chain: list[tuple[str, int]] = []
@@ -57,7 +65,7 @@ def _activity(nodes: Mapping[tuple[str, int], Mapping[str, object]], root: tuple
                 if not active:
                     return False
             return True
-        parent = _asset(nodes[current].get("Parent"), "Transform", "MeshRenderer FX parent")
+        parent = _parent_key(nodes[current].get("Parent"))
         current = transforms.get(parent, ("", 0))
     return None
 
@@ -146,6 +154,46 @@ def _source_mesh_templates(export: Mapping[str, object], manifest_path: Path) ->
             bpy.data.objects.remove(obj, do_unlink=True)
 
 
+_Key = tuple[str, int]
+_Record = Mapping[str, object]
+
+
+class _MeshSources(NamedTuple):
+    index: TransformIndex
+    exports: Mapping[_Key, _Record]
+    materials: Mapping[_Key, _Record]
+
+
+def _mesh_sources(path: Path) -> _MeshSources:
+    manifest = _record(read_scene_manifest(path), "FX manifest")
+    values = manifest.get("Nodes")
+    if not isinstance(values, list):
+        raise ValueError(f"MeshRenderer FX Nodes missing: manifest={path}")
+    nodes: dict[_Key, _Record] = {}
+    for value in values:
+        node = _record(value, "FX node")
+        parent = _record(node.get("Parent"), "FX node Parent")
+        source = _parent_key(parent)[0]
+        nodes[reference_key(node)] = (node if parent["Source"] == source
+                                      else {**node, "Parent": {**parent, "Source": source}})
+    exports_value = manifest.get("MeshExports")
+    if not isinstance(exports_value, list):
+        raise ValueError(f"MeshRenderer FX MeshExports missing: manifest={path}")
+    exports = {_asset(_record(value, "MeshExport").get("Asset"), "Mesh", "MeshExport.Asset"):
+               _record(value, "MeshExport") for value in exports_value}
+    materials_value = manifest.get("Materials")
+    if not isinstance(materials_value, list):
+        raise ValueError(f"MeshRenderer FX Materials missing: manifest={path}")
+    materials = {reference_key(value): _record(value, "FX material") for value in materials_value}
+    return _MeshSources(index_transforms(nodes), exports, materials)
+
+
+def _mesh_owners(index: TransformIndex, root: _Key) -> tuple[tuple[_Key, bool], ...]:
+    return tuple((owner, active) for owner, node in index.nodes.items()
+                 if node.get("RendererType") == "MeshRenderer"
+                 and (active := _activity(index, root, owner)) is not None)
+
+
 def build_scene_effect_meshes(effect_instances: Sequence[Mapping[str, object]],
                               collection: bpy.types.Collection,
                               material_factory: MeshMaterialFactory,
@@ -157,7 +205,8 @@ def build_scene_effect_meshes(effect_instances: Sequence[Mapping[str, object]],
 
     if max_effect_instances <= 0:
         raise ValueError(f"MeshRenderer FX instance limit must be positive: limit={max_effect_instances}")
-    manifests: dict[Path, Mapping[str, object]] = {}
+    manifests: dict[Path, _MeshSources] = {}
+    owners: dict[tuple[Path, _Key], tuple[tuple[_Key, bool], ...]] = {}
     templates: dict[tuple[Path, tuple[str, int]], tuple[bpy.types.Mesh, ...]] = {}
     audit: list[dict[str, object]] = []
     for index, instance in enumerate(effect_instances):
@@ -182,34 +231,15 @@ def build_scene_effect_meshes(effect_instances: Sequence[Mapping[str, object]],
                           "reason": "Effect SceneProbe manifest was not extracted"})
             continue
         if manifest_path not in manifests:
-            manifests[manifest_path] = _record(json.loads(manifest_path.read_text(encoding="utf-8-sig")), "FX manifest")
-        manifest = manifests[manifest_path]
+            manifests[manifest_path] = _mesh_sources(manifest_path)
+        matrix_nodes, exports, materials = manifests[manifest_path]
         root = _asset(instance.get("prefab_root"), "GameObject", "FX prefab root")
-        node_values = manifest.get("Nodes")
-        if not isinstance(node_values, list):
-            raise ValueError(f"MeshRenderer FX Nodes missing: manifest={manifest_path}")
-        nodes = {reference_key(node): _record(node, "FX node") for node in node_values}
-        matrix_nodes = {
-            key: dict(node) | {"Parent": dict(parent) | {"Source": _asset(parent, "Transform", "FX parent")[0]}}
-            for key, node in nodes.items()
-            for parent in (_record(node.get("Parent"), "FX node Parent"),)
-        }
-        exports_value = manifest.get("MeshExports")
-        if not isinstance(exports_value, list):
-            raise ValueError(f"MeshRenderer FX MeshExports missing: manifest={manifest_path}")
-        exports = {_asset(_record(value, "MeshExport").get("Asset"), "Mesh", "MeshExport.Asset"):
-                   _record(value, "MeshExport") for value in exports_value}
-        materials_value = manifest.get("Materials")
-        if not isinstance(materials_value, list):
-            raise ValueError(f"MeshRenderer FX Materials missing: manifest={manifest_path}")
-        materials = {reference_key(value): _record(value, "FX material") for value in materials_value}
+        owner_key = manifest_path, root
+        if owner_key not in owners:
+            owners[owner_key] = _mesh_owners(matrix_nodes, root)
         anchor = _anchor_matrix(instance.get("matrix"))
-        for owner, node in nodes.items():
-            if node.get("RendererType") != "MeshRenderer":
-                continue
-            active = _activity(nodes, root, owner)
-            if active is None:
-                continue
+        for owner, active in owners[owner_key]:
+            node = matrix_nodes.nodes[owner]
             row: dict[str, object] = {"entity_id": entity_id, "owner_source": owner[0],
                                       "owner_path_id": owner[1]}
             if not active:
@@ -321,6 +351,21 @@ def build_scene_effect_meshes(effect_instances: Sequence[Mapping[str, object]],
     return audit
 
 
+_DirectMeshes = dict[tuple[str, int], list[Mapping[str, object]]]
+
+
+def _direct_meshes(path: Path) -> _DirectMeshes:
+    exports = _record(read_scene_manifest(path), "Direct FX manifest").get("MeshExports")
+    if not isinstance(exports, list):
+        raise ValueError(f"Direct FX source mesh exports missing: manifest={path}")
+    meshes: _DirectMeshes = {}
+    for value in exports:
+        export = _record(value, "Direct FX mesh export")
+        key = _asset(export["Asset"], "Mesh", "Direct FX export asset")
+        meshes.setdefault(key, []).append(export)
+    return meshes
+
+
 def build_direct_effect_meshes(rows: Sequence[Mapping[str, object]], collection: bpy.types.Collection,
                                material_factory: MeshMaterialFactory, snapshot_age_seconds: float,
                                snapshot_camera: bpy.types.Object) -> list[dict[str, object]]:
@@ -329,7 +374,7 @@ def build_direct_effect_meshes(rows: Sequence[Mapping[str, object]], collection:
 
     from endfield_scene_direct_effects_plan import effect_mesh_streams_ready
 
-    manifests: dict[Path, Mapping[str, object]] = {}
+    meshes: dict[Path, _DirectMeshes] = {}
     templates: dict[tuple[Path, tuple[str, int]], tuple[bpy.types.Mesh, ...]] = {}
     seen: set[str] = set()
     audit: list[dict[str, object]] = []
@@ -346,15 +391,10 @@ def build_direct_effect_meshes(rows: Sequence[Mapping[str, object]], collection:
                           "resource": "direct_effect_manifest", "path": str(manifest_path),
                           "reason": "Effect SceneProbe manifest was not extracted"})
             continue
-        if manifest_path not in manifests:
-            manifests[manifest_path] = _record(json.loads(manifest_path.read_text("utf-8-sig")), "Direct FX manifest")
+        if manifest_path not in meshes:
+            meshes[manifest_path] = _direct_meshes(manifest_path)
         mesh_key = _asset(row["mesh_asset"], "Mesh", "Direct FX mesh asset")
-        manifest = manifests[manifest_path]
-        exports = manifest.get("MeshExports")
-        if not isinstance(exports, list):
-            raise ValueError(f"Direct FX source mesh exports missing: manifest={manifest_path}")
-        matches = [_record(value, "Direct FX mesh export") for value in exports
-                   if _asset(_record(value, "Direct FX mesh export")["Asset"], "Mesh", "Direct FX export asset") == mesh_key]
+        matches = meshes[manifest_path].get(mesh_key, ())
         if len(matches) != 1 or not effect_mesh_streams_ready(matches[0], manifest_path):
             raise ValueError(f"Direct FX source mesh stream contract changed: identity={identity}, matches={len(matches)}")
         export = matches[0]

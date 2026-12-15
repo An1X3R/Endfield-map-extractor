@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
 import gzip
 import hashlib
@@ -13,6 +13,7 @@ import struct
 import tempfile
 
 from . import flatbuffer as fb
+from .digests import sha256_blocks, sha256_bytes
 from .projected_decals import build_path_id_index, read_chunk, streaming_records
 from .scene_identity import validate_scene_id
 from .vfs_overlay import resolve_vfs_file
@@ -266,8 +267,8 @@ def read_native_lights(vfs_root: Path, path_hash: Path, map_id: str,
             raise FileNotFoundError(f"Native Light Init partner missing: {init_path}")
         init = read_chunk(vfs_root, entries[init_path])
         init_records = streaming_records(init)
-        source_sha256[streaming_path] = hashlib.sha256(stream).hexdigest()
-        source_sha256[init_path] = hashlib.sha256(init).hexdigest()
+        source_sha256[streaming_path] = sha256_bytes(stream)
+        source_sha256[init_path] = sha256_bytes(init)
         for entity_id, stream_record in hits:
             context = f"path={streaming_path}, entity={entity_id}"
             init_record = init_records.get(entity_id)
@@ -311,18 +312,21 @@ def _cache_fingerprint(vfs_root: Path, path_hash: Path, map_id: str) -> str:
 
     catalog = resolve_vfs_file(vfs_root, _GROUP, f"{_GROUP}.blc")
     group = load_group(vfs_root, _GROUP)
-    digest = hashlib.sha256()
-    for source in (catalog, path_hash, Path(__file__)):
-        digest.update(source.read_bytes())
     prefix = f"Data/Streaming/PC/{map_id}/Streaming/"
     chunks = {entry.file_chunk_md5_name for entry in group.iter_files()
               if entry.file_name.startswith(prefix) and
               ("/InitChunkData_" in entry.file_name or "/StreamingChunkData_" in entry.file_name)}
-    for name in sorted(chunks):
-        chunk = resolve_vfs_file(vfs_root, _GROUP, f"{name}.chk")
-        info = chunk.stat()
-        digest.update(f"{name}:{info.st_size}:{info.st_mtime_ns}\n".encode("ascii"))
-    return digest.hexdigest()
+
+    def blocks() -> Iterator[bytes]:
+        for source in (catalog, path_hash, Path(__file__)):
+            with source.open("rb") as stream:
+                yield from iter(lambda: stream.read(1024 * 1024), b"")
+        for name in sorted(chunks):
+            chunk = resolve_vfs_file(vfs_root, _GROUP, f"{name}.chk")
+            info = chunk.stat()
+            yield f"{name}:{info.st_size}:{info.st_mtime_ns}\n".encode("ascii")
+
+    return sha256_blocks(blocks())
 
 
 def _cache_properties(value: object, context: str) -> tuple[LightProperty, ...]:

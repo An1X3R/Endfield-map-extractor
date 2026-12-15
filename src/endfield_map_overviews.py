@@ -10,7 +10,8 @@ from typing import cast
 from PIL import Image, ImageChops, ImageDraw
 
 from endfield_scene_material_contract import require_object
-from generate_runtime_overview import TILE_RE, choose_tile_candidates, container_paths
+from endfield_scene_manifest_store import read_manifest_fields
+from generate_runtime_overview import TILE_RE, choose_tile_candidates, container_paths, tile_layer_rank
 
 
 FORMAT = "EndfieldMapOverviews/1"
@@ -28,20 +29,28 @@ def input_path(value: object, parent: Path) -> Path:
     return (path if path.is_absolute() else parent / path).resolve()
 
 
-def standard_tiles(scene: dict[str, object], root: Path, level: str) -> dict[tuple[int, int], Path]:
-    """Use the normal map texture layer, whose alpha defines the visible footprint."""
+def standard_tiles(scene: dict[str, object], root: Path) -> dict[str, dict[tuple[int, int], Path]]:
+    """Preserve the original alpha footprint and fill sprite-only coordinates on newer maps."""
     containers = container_paths(scene)
-    allowed = {key for key, paths in containers.items() if any(
-        "/ui/textures/levelmap/levelmapchunks/" in value.replace("\\", "/").lower() for value in paths
-    )}
     exports = cast(list[dict[str, object]], scene["TextureExports"])
-    selected = []
+    candidates: dict[str, dict[tuple[int, int], tuple[int, str]]] = {}
     for row in exports:
         asset = require_object(row["Asset"], "texture asset")
-        if (str(asset.get("Source", "")), str(asset.get("PathId", ""))) in allowed:
-            selected.append(row)
-    tiles, _ = choose_tile_candidates({**scene, "TextureExports": selected}, root, level)
-    return tiles
+        match = TILE_RE.fullmatch(str(asset.get("Name", "")))
+        if not match:
+            continue
+        key = str(asset.get("Source", "")), str(asset.get("PathId", ""))
+        rank, layer = tile_layer_rank(containers.get(key, []))
+        path = root / str(row.get("File", "")).replace("\\", "/")
+        if not rank or not path.is_file():
+            continue
+        level = f"{match['map']}_{match['level']}".lower()
+        coordinate = int(match["x"]), int(match["z"])
+        tiles = candidates.setdefault(level, {})
+        candidate = (int(layer == "textures_levelmapchunks"), str(path))
+        if coordinate not in tiles or candidate > tiles[coordinate]:
+            tiles[coordinate] = candidate
+    return {level: {key: Path(item[1]) for key, item in rows.items()} for level, rows in candidates.items()}
 
 
 def load_tile(path: Path, root: Path, size: tuple[int, int]) -> Image.Image:
@@ -53,7 +62,8 @@ def load_tile(path: Path, root: Path, size: tuple[int, int]) -> Image.Image:
 
 def compose_map(spec: dict[str, object], scene_path: Path, output: Path) -> dict[str, object]:
     """Extend image coverage without changing ownership or the sector export contract."""
-    scene = read_object(scene_path)
+    scene = read_manifest_fields(scene_path, frozenset({"Containers", "TextureExports"}))
+    tiles_by_level = standard_tiles(scene, scene_path.parent)
     bounds = require_object(spec["worldBounds"], "world bounds")
     xmin, xmax, zmin, zmax = (float(cast(float, bounds[k])) for k in ("xmin", "xmax", "zmin", "zmax"))
     size = int(cast(int, spec["sectorSizeMetres"]))
@@ -89,7 +99,7 @@ def compose_map(spec: dict[str, object], scene_path: Path, output: Path) -> dict
 
     for level, level_spec in specs.items():
         rect = require_object(level_spec["worldRect"], "level world rectangle")
-        tiles = standard_tiles(scene, scene_path.parent, level)
+        tiles = tiles_by_level.get(level.lower(), {})
         for (tx, tz), path in sorted(tiles.items()):
             world_x = float(cast(float, rect["xmin"])) + (tx - 1) * size
             world_z = float(cast(float, rect["zmin"])) + (tz - 1) * size

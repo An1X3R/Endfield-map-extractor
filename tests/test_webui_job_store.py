@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +12,35 @@ from webui_job_store import JobStore
 
 
 class JobStoreTests(unittest.TestCase):
+    def test_cancellation_probe_observes_local_and_external_requests(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            owner = JobStore(temporary)
+            other = JobStore(temporary)
+            job_id: str = owner.create(canonicalize_job(payload()))["job_id"]
+            local = owner.cancellation_probe(job_id)
+            external = other.cancellation_probe(job_id)
+            self.assertFalse(local())
+            self.assertFalse(external())
+            owner.request_cancel(job_id)
+            self.assertTrue(local())
+            time.sleep(0.06)
+            self.assertTrue(external())
+
+    def test_utf8_cursor_survives_restart_and_another_writer(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = JobStore(temporary)
+            job_id = store.create(canonicalize_job(payload()))["job_id"]
+            second = store.log(job_id, "résumé\n✓")
+            self.assertEqual(store.events(job_id, 1), [second])
+            self.assertEqual(store.events(job_id, 2), [])
+            restarted = JobStore(temporary)
+            third = restarted.log(job_id, "third")
+            self.assertEqual(third["sequence"], 3)
+            self.assertEqual(store.events(job_id, 2), [third])
+            fourth = store.log(job_id, "fourth")
+            self.assertEqual(restarted.events(job_id, 1), [second, third, fourth])
+            self.assertEqual(store.events(job_id, 99), [])
+
     def test_polling_and_updates_preserve_atomic_state_and_events(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             store = JobStore(Path(temporary))

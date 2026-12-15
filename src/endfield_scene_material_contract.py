@@ -5,7 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
-from endfield_scene_io import (SceneSourceCacheSlot, cached_scene_source_value,
+from endfield_scene_io import (SceneJsonObject, SceneSourceCacheSlot, cached_scene_source_value,
                                read_scene_manifest, resolve_scene_read_path, resolve_scene_existing_files)
 from typing import NotRequired, TypedDict, cast
 from endfield_shader_contract import emission_source, surface_family, uses_mro, uses_normal_map, has_verified_lit_top_layer
@@ -142,6 +142,8 @@ def resolve_existing_export_files(paths: tuple[Path, ...]) -> dict[str, Path]:
 
 
 def require_object(value: object, context: str) -> dict[str, object]:
+    if type(value) is SceneJsonObject:
+        return value
     if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
         raise ValueError(f"Expected object: {context}")
     return cast(dict[str, object], value)

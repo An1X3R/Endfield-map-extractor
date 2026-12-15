@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-import hashlib
 import json
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any
 
-from endfield_map_layer_contract import is_hlod_name as _is_hlod_name
+from endfield_map_layer_contract import is_hlod_name as _is_hlod_name, sha256_file
 
 
 class AssetResolutionError(RuntimeError):
@@ -18,14 +17,6 @@ class AssetResolutionError(RuntimeError):
 
 
 ASSET_RESOLUTION_POLICY_VERSION = "2"
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest().upper()
 
 
 def _lod_kind(value: str | None) -> str:
@@ -165,7 +156,9 @@ def _read_scene_probe(
     source = path.expanduser().resolve()
     if not source.is_file():
         raise FileNotFoundError(f"SceneProbe manifest is missing: {source}")
-    manifest = json.loads(source.read_text(encoding="utf-8-sig"))
+    from endfield_scene_manifest_store import read_manifest_fields
+
+    manifest = read_manifest_fields(source, frozenset({"Format", "Containers", "Nodes", "MeshExports"}))
     if manifest.get("Format") != "EndfieldSceneProbe/1":
         raise AssetResolutionError(f"Unsupported SceneProbe manifest: {source}")
 
@@ -598,6 +591,10 @@ def build_asset_resolution_database(
     return {
         "format": "EndfieldAutomaticAssetResolutionSummary/1",
         "asset_resolution_policy_version": ASSET_RESOLUTION_POLICY_VERSION,
+        "instances_sha256": meta["instances_sha256"],
+        "resource_database_sha256": meta["resource_database_sha256"],
+        "bundle_scan_sha256": meta["bundle_scan_sha256"],
+        "scene_probe_manifest_sha256": meta["scene_probe_manifest_sha256"],
         "map": map_id,
         "uniqueBases": len(bases),
         "instances": sum(int(row[1]) for row in bases),

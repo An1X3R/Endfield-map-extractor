@@ -14,7 +14,10 @@ import tempfile
 from types import MappingProxyType
 from typing import TypedDict, cast
 
-from endfield_scene_io import SceneInputChangedError, _file_stamp, _freeze_cached_value
+from endfield_scene_io import (
+    SceneInputChangedError, SceneSourceCacheSlot, _file_stamp, _freeze_cached_value,
+    cached_scene_source_value,
+)
 from endfield_scene_material_contract import (
     MaterialRecord, _build_catalog, reference_key, resolve_export_path, validate_material,
 )
@@ -45,6 +48,16 @@ class PlanningCatalog:
     materials: Mapping[AssetKey, MaterialRecord]
     textures: Mapping[AssetKey, tuple[Path, str]]
     requires_extra_uv: bool
+
+
+@dataclass(frozen=True)
+class _PlanningKeys:
+    materials: tuple[AssetKey, ...]
+    textures: tuple[AssetKey, ...]
+    requires_extra_uv: bool
+
+
+_PLANNING_CATALOG = SceneSourceCacheSlot("scene-planning-catalog", _PlanningKeys, 1, 256 * 1024**2)
 
 
 def _json_bytes(value: object) -> bytes:
@@ -179,7 +192,7 @@ def _identity(paths: tuple[Path, ...]) -> str:
                         "sources": [{"path": str(path), "stamp": asdict(_file_stamp(path))} for path in paths]}).decode("ascii")
 
 
-def _load(path: Path, identity: str) -> PlanningCatalog:
+def _load(path: Path, identity: str) -> _PlanningKeys:
     try:
         with closing(_connection(path)) as database:
             page_count = database.execute("PRAGMA page_count").fetchone()[0]
@@ -211,8 +224,7 @@ def _load(path: Path, identity: str) -> PlanningCatalog:
             raise PlanningCatalogCorruptError(f"Planning catalog key index differs: path={path}, table={table}")
         keys.append(tuple(_key(reference, path) for reference in references))
     materials, textures = keys
-    return PlanningCatalog(_Materials(path, materials, frozenset(materials)),
-                           _Textures(path, textures, frozenset(textures)), cast(bool, metadata["requires_extra_uv"]))
+    return _PlanningKeys(materials, textures, cast(bool, metadata["requires_extra_uv"]))
 
 
 def _write(paths: tuple[Path, ...], path: Path, identity: str) -> None:
@@ -257,7 +269,7 @@ def _write(paths: tuple[Path, ...], path: Path, identity: str) -> None:
             published = _load(path, identity)
             if (published.requires_extra_uv != requires_extra_uv
                     or tuple(_reference(key) for key in published.materials) != material_refs
-                    or cast(_Textures, published.textures).references != tuple(_key(reference, path) for reference in texture_refs)):
+                    or published.textures != tuple(_key(reference, path) for reference in texture_refs)):
                 raise PlanningCatalogCorruptError(f"Concurrent planning catalog builders disagree: path={path}")
     finally:
         temporary.unlink(missing_ok=True)
@@ -273,7 +285,9 @@ def load_planning_catalog(paths: tuple[Path, ...], cache_root: Path) -> Planning
     path = cache_root.expanduser().resolve() / "scene_planning_catalog_v1" / key[:2] / f"{key}.sqlite"
     if not path.exists():
         _write(resolved, path, identity)
-    catalog = _load(path, identity)
+    # Share key tables across batches. Decoded material and texture rows belong to one plan.
+    keys = cached_scene_source_value(_PLANNING_CATALOG, (path,), (key,), lambda: _load(path, identity))
     if _identity(resolved) != identity:
         raise SceneInputChangedError(f"Planning catalog sources changed during load: paths={resolved}")
-    return catalog
+    return PlanningCatalog(_Materials(path, keys.materials, frozenset(keys.materials)),
+                           _Textures(path, keys.textures, frozenset(keys.textures)), keys.requires_extra_uv)

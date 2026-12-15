@@ -11,10 +11,10 @@ import time
 import bpy
 from mathutils import Matrix
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 from character_animation_binding import attach_animation_with_bind_worlds, fields, rows, source_matrix, validate_attached_animation
 from character_geometry import _nodes, _worlds, geometry_bind_worlds
-from character_authoring_validation import character_invariants, material_signature_details, shape_signatures, verify_preserved_shapes
+from character_authoring_validation import invariants_with_material_digest, material_signature_details, shape_signatures, verify_preserved_shapes
 
 
 def sha(path: Path) -> str:
@@ -195,7 +195,6 @@ def prefab_geometry_bind_worlds(geometry: dict[str, object], hierarchy: list[dic
 
 def persistent_invariants(names: tuple[str, ...]) -> dict[str, object]:
     """Ignore unsaved orphan material trees while retaining every persistent source graph."""
-    original = character_invariants(names)
     details = material_signature_details()
     trees = tuple(row for row in details["trees"] if not row["owner"].startswith("material:")
                   or bpy.data.materials[row["owner"][len("material:"):]].users > 0
@@ -204,7 +203,7 @@ def persistent_invariants(names: tuple[str, ...]) -> dict[str, object]:
     for row in trees:
         digest.update(row["owner"].encode())
         digest.update(row["sha256"].encode())
-    return {**original, "material_graph_static_inputs_and_drivers": digest.hexdigest()}
+    return invariants_with_material_digest(names, digest.hexdigest())
 
 
 def main(path: Path) -> None:

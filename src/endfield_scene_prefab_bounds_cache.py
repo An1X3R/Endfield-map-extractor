@@ -47,17 +47,14 @@ def verified_bounds_manifest(receipt: Path, root: Path, probe: str, game: str) -
 
 def available_bounds_prefabs(manifest: Path, requested: frozenset[str]) -> frozenset[str]:
     """Require exact source roots and complete mesh-bound references before reuse."""
-    from endfield_scene_effects_plan import _PrefabCandidate, _root_members
+    from endfield_scene_effects_plan import _PrefabCandidate, _asset, prefab_source
 
     data = require_object(read_scene_manifest(manifest), str(manifest))
     if data.get('Format') != 'EndfieldSceneProbe/1':
         raise ValueError(f'Unsupported prefab bounds source manifest: {manifest}')
     if any(not isinstance(data.get(name), list) for name in ('MeshBounds', 'Nodes', 'LodGroups')):
         return frozenset()
-    bounds = {reference_key(require_object(require_object(value, 'mesh bound')['Asset'], 'mesh bound asset'))
-              for value in cast(list[object], data['MeshBounds'])}
-    nodes = {reference_key(require_object(value, 'prefab bounds node')): require_object(value, 'prefab bounds node')
-             for value in cast(list[object], data['Nodes'])}
+    source = prefab_source(data)
     result: set[str] = set()
     for value in cast(list[object], data['Containers']):
         row = require_object(value, 'prefab bounds container')
@@ -65,12 +62,11 @@ def available_bounds_prefabs(manifest: Path, requested: frozenset[str]) -> froze
         asset = row.get('Asset')
         if name not in requested or not isinstance(asset, dict) or asset.get('Type') != 'GameObject':
             continue
-        if reference_key(asset) not in nodes:
+        if reference_key(asset) not in source.hierarchy.nodes:
             continue
-        candidate = _PrefabCandidate(name, asset, manifest, data)
-        members = _root_members(candidate)
-        meshes = tuple(nodes[key].get('Mesh') for key in members)
-        if all(mesh is None or reference_key(require_object(mesh, 'prefab bounds mesh')) in bounds for mesh in meshes):
+        candidate = _PrefabCandidate(name, _asset(asset, 'prefab root'), manifest, source)
+        meshes = (node.get('Mesh') for node in candidate.nodes)
+        if all(mesh is None or reference_key(require_object(mesh, 'prefab bounds mesh')) in source.mesh_bounds for mesh in meshes):
             result.add(name)
     return frozenset(result)
 

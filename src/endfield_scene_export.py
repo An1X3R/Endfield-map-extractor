@@ -1,7 +1,6 @@
 """Run portable scene builds from a user's prepared runtime and selected Blender."""
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -16,16 +15,17 @@ import threading
 from typing import NotRequired, TypedDict, cast
 
 from endfield_scene_material_contract import require_object
-from endfield_scene_io import SceneIoSession, scene_io_session, single_scene_plan_io_session
+from extractor_core.digests import sha256_stream
+from endfield_scene_io import SceneIoSession, batched_scene_plan_io_session, single_scene_plan_io_session
 from endfield_scene_pipeline import SceneWorkerCleanupError
 from endfield_scene_capacity import (
     ActiveMemoryReservation, ProcessMemorySnapshot, memory_admission,
     process_memory_snapshot, system_memory_snapshot,
 )
 from endfield_scene_memory import (
-    SceneMemoryCalibration, SceneMemoryCatalog, SceneMemoryEstimate, SceneMemoryWorkload,
-    cached_scene_memory_catalog, merge_scene_memory_calibrations, read_scene_memory_calibrations, scene_memory_catalog_key,
-    scene_memory_estimate, scene_memory_tool_signature, scene_memory_workload,
+    SceneMemoryCalibration, SceneMemoryEstimate, SceneMemoryWorkload,
+    batch_memory_workload, merge_scene_memory_calibrations, read_scene_memory_calibrations,
+    scene_memory_estimate, scene_memory_tool_signature,
     write_scene_memory_calibrations,
 )
 
@@ -264,7 +264,7 @@ def _scene_export_io_session(canonical: Mapping[str, object],
     """Choose index retention from the exact final-plan reuse lifecycle."""
     if _can_reuse_preflight_plan(canonical, batches):
         return single_scene_plan_io_session()
-    return scene_io_session()
+    return batched_scene_plan_io_session()
 
 
 def build_scene_exports(runtime_path: Path, canonical: Mapping[str, object], output: Path,
@@ -344,15 +344,15 @@ def _build_scene_exports(runtime_path: Path, canonical: Mapping[str, object], ou
     requested = os.environ.get("ENDFIELD_SCENE_WORKERS", "2")
     if requested not in ("1", "2"):
         raise ValueError("ENDFIELD_SCENE_WORKERS must be 1 or 2; unset it for automatic admission")
-    capacity = 2 if requested == "2" and len(batches) > 1 and (os.cpu_count() or 1) >= 4 else 1
-    measure_memory = os.name == "nt"
-    initial_memory = system_memory_snapshot() if measure_memory or capacity > 1 else None
+    observe_memory = os.name == "nt"
+    capacity = 2 if observe_memory and requested == "2" and len(batches) > 1 and (os.cpu_count() or 1) >= 4 else 1
+    measure_memory = capacity > 1
+    initial_memory = system_memory_snapshot() if observe_memory else None
     initial_available = initial_memory.available_physical_bytes if initial_memory is not None else 0
     reserve_bytes = max(2 * 1024 ** 3, (initial_memory.total_physical_bytes + 9) // 10) if initial_memory is not None else 0
     tool_signature = scene_memory_tool_signature(Path(str(source["blender_exe"]))) if measure_memory else ""
     calibration_path = cache.resolve() / "scene_memory_calibration.json"
     calibrations = read_scene_memory_calibrations(calibration_path, tool_signature) if measure_memory else ()
-    catalogs: dict[tuple[tuple[str, int, int], ...], SceneMemoryCatalog] = {}
     workloads: dict[int, SceneMemoryWorkload] = {}
     estimates: dict[int, SceneMemoryEstimate] = {}
     observations: dict[int, _SceneMemoryObservation] = {}
@@ -386,12 +386,7 @@ def _build_scene_exports(runtime_path: Path, canonical: Mapping[str, object], ou
         estimate: SceneMemoryEstimate | None = None
         if measure_memory:
             stage_started = time.perf_counter()
-            catalog_key = scene_memory_catalog_key(plan)
-            if catalog_key not in catalogs:
-                if len(catalogs) >= 4:
-                    catalogs.pop(next(iter(catalogs)))
-                catalogs[catalog_key] = cached_scene_memory_catalog(cache.resolve(), catalog_key, tool_signature)
-            workload = scene_memory_workload(plan, catalogs[catalog_key])
+            workload = batch_memory_workload(plan, cache.resolve(), tool_signature)
             with memory_lock:
                 estimate = scene_memory_estimate(workload, calibrations, tool_signature)
                 workloads[index] = workload
@@ -424,13 +419,15 @@ def _build_scene_exports(runtime_path: Path, canonical: Mapping[str, object], ou
         blend = directory / (str(canonical["map_id"]) + ".blend")
         audit = directory / "scene_audit.json"
         command = [str(source["blender_exe"]), "--background", "--factory-startup", "--python-exit-code", "1",
-                   "--python", str(builder), "--", "--plan", str(plan), "--output", str(blend), "--audit", str(audit)]
+                   "--python", str(builder), "--", "--manifest-cache-root", str(cache.resolve()),
+                   "--plan", str(plan), "--output", str(blend), "--audit", str(audit)]
         stage_started = time.perf_counter()
-        if item.memory_workload is not None:
-            with memory_lock:
-                estimate = scene_memory_estimate(item.memory_workload, calibrations, tool_signature)
-                estimates[index] = estimate
-                live_reservations[index] = ActiveMemoryReservation(estimate.budget_bytes, ProcessMemorySnapshot(0, 0, 0, 0))
+        if observe_memory:
+            if item.memory_workload is not None:
+                with memory_lock:
+                    estimate = scene_memory_estimate(item.memory_workload, calibrations, tool_signature)
+                    estimates[index] = estimate
+                    live_reservations[index] = ActiveMemoryReservation(estimate.budget_bytes, ProcessMemorySnapshot(0, 0, 0, 0))
 
             def observe(process: subprocess.Popen[bytes]) -> None:
                 current = process_memory_snapshot(int(process._handle))
@@ -443,7 +440,8 @@ def _build_scene_exports(runtime_path: Path, canonical: Mapping[str, object], ou
                         min(system.available_physical_bytes, previous.minimum_available_physical_bytes if previous else system.available_physical_bytes),
                         min(system.available_commit_bytes, previous.minimum_available_commit_bytes if previous else system.available_commit_bytes),
                         previous.samples + 1 if previous else 1)
-                    live_reservations[index] = ActiveMemoryReservation(estimate.budget_bytes, current)
+                    if index in live_reservations:
+                        live_reservations[index] = ActiveMemoryReservation(estimates[index].budget_bytes, current)
 
             _run_observed_scene_process(command, directory / "blender.log", environment, check, observe)
         else:
@@ -451,7 +449,7 @@ def _build_scene_exports(runtime_path: Path, canonical: Mapping[str, object], ou
         timing: SceneStageTiming = {"stage": "blender_build_verify", "batch": index + 1,
                                     "seconds": time.perf_counter() - stage_started,
                                     "started_seconds": stage_started - started}
-        if item.memory_workload is not None:
+        if observe_memory:
             with memory_lock:
                 observation = observations[index]
             timing["memory"] = {"peak_working_set_bytes": observation.peak_working_set_bytes,
@@ -463,7 +461,7 @@ def _build_scene_exports(runtime_path: Path, canonical: Mapping[str, object], ou
         if report.get("reopen_verified") is not True or not blend.is_file():
             raise ValueError(f"Blender did not produce a verified scene: {audit}")
         with blend.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            digest = sha256_stream(stream)
         artifact: SceneArtifact = {"path": str(blend.relative_to(output)), "audit": str(audit.relative_to(output)),
                         "plan": str(plan.relative_to(output)), "bytes": blend.stat().st_size, "sha256": digest,
                         "instances": int(cast(int, report["instances"])), "pending": int(cast(int, report["pending"]))}
@@ -490,7 +488,8 @@ def _build_scene_exports(runtime_path: Path, canonical: Mapping[str, object], ou
         "shared_io": io_session.statistics(),
         "scheduling": {"workers": capacity, "requested_limit": int(requested), "initial_available_bytes": initial_available,
                        "system_reserve_bytes": reserve_bytes, "admission": admission,
-                       "memory_policy": "verified process peak feature envelope; 25% or 256 MiB margin; unobserved workloads run solo; live physical and commit growth reserved; not a hard memory limit",
+                       "memory_policy": ("verified process peak feature envelope; 25% or 256 MiB margin; unobserved workloads run solo; live physical and commit growth reserved; not a hard memory limit"
+                                         if measure_memory else "serial build; no concurrent admission estimate"),
                        "calibration_path": str(calibration_path) if measure_memory else None,
                        "tool_signature": tool_signature,
                        "memory_estimates": {index + 1: asdict(estimate) for index, estimate in estimates.items()},

@@ -7,7 +7,9 @@ import struct
 import tempfile
 import unittest
 
-from endfield_scene_memory import (SceneMemoryCalibration, SceneMemoryWorkload,
+from endfield_scene_material_contract import load_catalog
+from endfield_scene_material_handoff import build_material_catalog_handoff, capture_material_catalog_sources
+from endfield_scene_memory import (SceneMemoryCalibration, SceneMemoryWorkload, batch_memory_workload,
     cached_scene_memory_catalog, merge_scene_memory_calibrations, read_scene_memory_calibrations, scene_memory_catalog,
     scene_memory_catalog_key, scene_memory_estimate, scene_memory_workload, write_scene_memory_calibrations)
 
@@ -59,6 +61,7 @@ class SceneMemoryTests(unittest.TestCase):
                                       "Scale": [1, 1], "Offset": [0, 0]}]}
             manifest = root / "manifest.json"
             manifest.write_text(json.dumps({"Format": "EndfieldSceneProbe/1", "Materials": [material],
+                "Nodes": [], "Particles": {"Renderers": [{"Materials": [{"Target": {"Source": "CAB-M", "PathId": 1}}]}]},
                 "TextureExports": [{"Asset": {"Source": "CAB-T", "PathId": 3}, "File": "selected.png"},
                                    {"Asset": {"Source": "CAB-T", "PathId": 4}, "File": "unselected.png"}]}), encoding="utf-8")
             mesh = root / "mesh.obj"
@@ -89,8 +92,27 @@ class SceneMemoryTests(unittest.TestCase):
             self.assertEqual(features["instance_count"], 3)
             self.assertEqual(features["texture_file_count"], 1)
             self.assertEqual(features["texture_float_rgba_bytes"], 8 * 4 * 16)
+            selected = build_material_catalog_handoff(data, *load_catalog((manifest,)),
+                                                      capture_material_catalog_sources((manifest,)))
+            current = root / "selected_plan.json"
+            current.write_text(json.dumps({**data, "material_catalog": selected}), encoding="utf-8")
+            measured = batch_memory_workload(current, root / "selected_cache", "b" * 64)
+            self.assertEqual(dict(measured.features)["texture_file_count"], 1)
+            self.assertFalse((root / "selected_cache").exists())
+            broken = {**selected, "textures": []}
+            current.write_text(json.dumps({**data, "material_catalog": broken}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "payload SHA-256 differs"):
+                batch_memory_workload(current, root / "selected_cache", "b" * 64)
             (root / "selected.png").write_bytes((root / "selected.png").read_bytes() + b"changed")
             self.assertNotEqual(workload.input_signature, scene_memory_workload(plan, catalog).input_signature)
+            direct = {**data, "instances": [], "water_depth_instances": [],
+                      "direct_effect_renderers": [{"scene_manifest": str(manifest),
+                                                   "material_asset": {"Source": "CAB-M", "PathId": 99}}]}
+            plan.write_text(json.dumps(direct), encoding="utf-8")
+            self.assertEqual(dict(scene_memory_workload(plan, catalog).features)["texture_file_count"], 0)
+            prefab = {**direct, "direct_effect_renderers": [], "effect_instances": [{"scene_manifest": str(manifest)}]}
+            plan.write_text(json.dumps(prefab), encoding="utf-8")
+            self.assertEqual(dict(scene_memory_workload(plan, catalog).features)["texture_file_count"], 1)
             manifest.write_text(manifest.read_text(encoding="utf-8") + "\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "descriptor does not match"):
                 scene_memory_workload(plan, catalog)

@@ -245,8 +245,9 @@ def main(request_path: Path) -> None:
     cache_identity = None
     restored = None
     job_sample = sample
+    sys.path.insert(0, str(request.repository_src))
+    from extractor_core.digests import sha256_path
     if request.cache_dir is not None:
-        sys.path.insert(0, str(request.repository_src))
         from endfield_character_cache import CharacterDataCache
         from endfield_character_prepared_cache import prepared_identity, restore_prepared, new_prepared_root, publish_prepared
         blocked = (request.game_root, request.database.parent, request.cab_inventory.parent)
@@ -347,7 +348,7 @@ def main(request_path: Path) -> None:
     if audited['status'] != 'passed':
         raise AssertionError('Final reopened character verification did not pass')
     blend = target / 'character.blend'
-    digest = hashlib.sha256(blend.read_bytes()).hexdigest()
+    digest = sha256_path(blend)
     report = {'format': 'EndfieldCharacterExport/1', 'status': 'exported_reopened', 'started_utc': started_utc,
         'character_id': request.character_id, 'config': str(request_path), 'config_sha256': hashlib.sha256(request_path.read_bytes()).hexdigest(),
         'blend': str(blend), 'blend_sha256': digest, 'blend_bytes': blend.stat().st_size,

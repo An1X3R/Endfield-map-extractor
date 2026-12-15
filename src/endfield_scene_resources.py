@@ -14,8 +14,10 @@ from uuid import uuid4
 
 from endfield_scene_io import SceneSourceCacheSlot, cached_scene_source_value
 from endfield_scene_io import read_scene_manifest, resolve_scene_read_path
+from endfield_scene_manifest_store import read_manifest_fields
 from endfield_scene_material_contract import (MaterialRecord, load_catalog, reference_key, require_object, resolve_export_path,
                                              resolve_existing_export_files)
+from extractor_core.digests import sha256_stream
 from extractor_core.resources import extract_candidate_bundles, read_bundle_closure_names
 from endfield_scene_helpers import SceneHelpers, require_prepared_scene_helpers
 from endfield_scene_mesh_uv_contract import RequiredUvStreams
@@ -63,7 +65,7 @@ def describe_file(path: Path) -> dict[str, object]:
 
     def build() -> _FileDescription:
         with source.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest().upper()
+            digest = sha256_stream(stream).upper()
         return _FileDescription(source.stat().st_size, digest)
 
     description = cached_scene_source_value(
@@ -143,6 +145,8 @@ def ready_requested_resource_paths(manifests: tuple[Path, ...], requested: froze
     from endfield_scene_effects_plan import observed_requested_effect_prefabs
     from endfield_scene_planning_catalog import load_planning_catalog
 
+    if not requested:
+        return frozenset()
     catalog = load_planning_catalog(manifests, cache_root)
     roots = frozenset(path.split("##", 1)[0] for path in requested)
     observed = observed_requested_effect_prefabs(manifests, roots, catalog.materials, catalog.textures)
@@ -162,7 +166,9 @@ def _ready_resource_paths(
     water_keys: set[tuple[str, int]] = set()
     array_keys: set[tuple[str, int]] = set()
     water_records: list[tuple[str, dict[str, object]]] = []
-    containers: list[dict[str, object]] = []
+    containers: list[tuple[str, dict[str, object]]] = []
+    selected_mesh_keys: set[tuple[str, int]] = set()
+    mesh_sections: list[tuple[Path, list[object]]] = []
     for path in manifests:
         data = require_object(read_scene_manifest(path), str(path))
         terrain_metadata: list[tuple[str, tuple[str, int]]] = []
@@ -170,13 +176,19 @@ def _ready_resource_paths(
             row = require_object(value, "container")
             asset = row.get("Asset")
             container = str(row["Container"]).replace("\\", "/").casefold()
-            if (isinstance(asset, dict) and asset.get("Type") == "MonoBehaviour" and selects_container(container)
+            if not selects_container(container) or asset is None:
+                continue
+            record = require_object(asset, "container asset")
+            containers.append((container, record))
+            if record.get("Type") == "Mesh":
+                selected_mesh_keys.add(reference_key(record))
+            if (record.get("Type") == "MonoBehaviour"
                     and re.fullmatch(r"assets/beyond/dynamicassets/scenes/pc/[a-z0-9_]+/terrain/hgterrainsurfacesdata\.asset", container)):
                 terrain_metadata.append((container, reference_key(asset)))
         terrain_sources = {key[0] for _, key in terrain_metadata}
         serialized_sources = {
             str(row["Name"]).casefold()
-            for value in cast(list[object], data.get("SerializedFiles", []))
+            for value in (cast(list[object], data.get("SerializedFiles", [])) if terrain_sources else ())
             for row in [require_object(value, "serialized source")]
             if isinstance(row.get("Name"), str) and str(row["Name"]).casefold() in terrain_sources
             and isinstance(row.get("OriginalPath"), str)
@@ -193,27 +205,22 @@ def _ready_resource_paths(
             for value in records:
                 row = require_object(value, "water record")
                 water_records.append((kind, row))
-        for value in cast(list[object], data["MeshExports"]):
+        mesh_sections.append((path, cast(list[object], data["MeshExports"])))
+    # A container and its exported mesh may live in different manifests.
+    for path, exports in mesh_sections:
+        for value in exports:
             row = require_object(value, "mesh export")
             file = row.get("File")
             if not file:
                 continue
             if not isinstance(file, str):
                 raise ValueError(f"Expected a nonempty resource path relative to {path.parent}")
-            candidate = Path(file).expanduser()
-            mesh_candidates.append((reference_key(require_object(row["Asset"], "mesh asset")),
-                                    candidate if candidate.is_absolute() else path.parent / candidate))
-        containers.extend(require_object(value, "container") for value in cast(list[object], data["Containers"]))
-    selected_mesh_keys = {
-        reference_key(asset)
-        for row in containers
-        if selects_container(str(row["Container"]).replace("\\", "/").casefold())
-        and isinstance((asset := row.get("Asset")), dict) and asset.get("Type") == "Mesh"
-    }
-    selected_candidates = tuple(candidate for key, candidate in mesh_candidates if key in selected_mesh_keys)
-    existing_meshes = resolve_existing_export_files(selected_candidates)
-    mesh_keys.update(key for key, candidate in mesh_candidates
-                     if key in selected_mesh_keys and str(candidate) in existing_meshes)
+            key = reference_key(row["Asset"])
+            if key in selected_mesh_keys:
+                candidate = Path(file).expanduser()
+                mesh_candidates.append((key, candidate if candidate.is_absolute() else path.parent / candidate))
+    existing_meshes = resolve_existing_export_files(tuple(candidate for _, candidate in mesh_candidates))
+    mesh_keys.update(key for key, candidate in mesh_candidates if str(candidate) in existing_meshes)
     for kind, row in water_records:
         header = require_object(row.get("Header"), "water header")
         key = reference_key(require_object(header.get("Asset"), "water asset"))
@@ -231,14 +238,8 @@ def _ready_resource_paths(
         if complete:
             water_keys.add(key)
     ready = set(observed_effects)
-    for row in containers:
-        if row.get("Asset") is None:
-            continue
-        asset = require_object(row["Asset"], "container asset")
+    for container, asset in containers:
         key = reference_key(asset)
-        container = str(row["Container"]).replace("\\", "/").casefold()
-        if not selects_container(container):
-            continue
         if asset.get("Type") == "Mesh" and key in mesh_keys:
             ready.add(container + "##" + str(asset["Name"]).casefold())
             if container.endswith(".asset"):
@@ -455,7 +456,13 @@ def ensure_scene_resources(runtime_path: Path, plan_path: Path,
     cache_root = resolve_path(paths["cache_root"], runtime_path.parent)
     if cache_root.is_relative_to(resolve_path(paths["game_root"], runtime_path.parent)):
         raise ValueError(f"Scene planning cache cannot be inside the game: {cache_root}")
-    missing = requested - ready_requested_resource_paths(manifests, requested, cache_root)
+    prefab_values = plan.get("required_prefab_geometry_paths", [])
+    if not isinstance(prefab_values, list) or any(not isinstance(path, str) or path not in requested for path in prefab_values):
+        raise ValueError("Ordinary prefab requests must be a subset of required_resource_paths")
+    required_prefabs = frozenset(cast(list[str], prefab_values))
+    # Ordinary geometry has its own dependency check and needs no particle section.
+    general_paths = requested - required_prefabs
+    missing = general_paths - ready_requested_resource_paths(manifests, general_paths, cache_root)
     from endfield_scene_direct_effects_plan import ready_requested_effect_mesh_paths
 
     streams = plan.get("required_effect_mesh_paths", [])
@@ -484,10 +491,6 @@ def ensure_scene_resources(runtime_path: Path, plan_path: Path,
     from endfield_scene_prefab_geometry_plan import observed_prefab_geometry_paths
     from endfield_scene_planning_catalog import load_planning_catalog
 
-    prefab_values = plan.get("required_prefab_geometry_paths", [])
-    if not isinstance(prefab_values, list) or any(not isinstance(path, str) or path not in requested for path in prefab_values):
-        raise ValueError("Ordinary prefab requests must be a subset of required_resource_paths")
-    required_prefabs = frozenset(cast(list[str], prefab_values))
     if required_prefabs:
         catalog = load_planning_catalog(manifests, cache_root)
         prefab_ready = observed_prefab_geometry_paths(manifests, required_prefabs, catalog.materials, catalog.textures)
@@ -600,9 +603,9 @@ def ensure_scene_resources(runtime_path: Path, plan_path: Path,
             run_scene_process([str(helpers.probe), str(bundles), str(output), "--include-unreferenced"],
                               work / "probe.log", environment, check_cancelled)
             manifest = output / "scene_manifest.json"
-            if read_json(manifest).get("Format") != "EndfieldSceneProbe/1":
+            if read_manifest_fields(manifest, frozenset({"Format"})).get("Format") != "EndfieldSceneProbe/1":
                 raise ValueError(f"Invalid supplementary SceneProbe output: {manifest}")
-            after = ready_requested_resource_paths((*manifests, manifest), requested, cache_root)
+            after = ready_requested_resource_paths((*manifests, manifest), general_paths, cache_root)
             stream_missing = (required_streams - ready_requested_effect_mesh_paths(
                 (*manifests, manifest), required_streams)) if required_streams else frozenset()
             uv_missing = (required_uv_paths - ready_uv_stream_paths((*manifests, manifest), tuple(uv_requirements))) if uv_requirements else frozenset()
@@ -611,7 +614,7 @@ def ensure_scene_resources(runtime_path: Path, plan_path: Path,
                 catalog = load_planning_catalog((*manifests, manifest), cache_root)
                 prefab_missing = required_prefabs - observed_prefab_geometry_paths(
                     (*manifests, manifest), required_prefabs, catalog.materials, catalog.textures)
-            result["missingAfter"] = sorted((requested - after - required_prefabs) | stream_missing | uv_missing | prefab_missing)
+            result["missingAfter"] = sorted((general_paths - after) | stream_missing | uv_missing | prefab_missing)
             output_manifest = describe_file(manifest)
         else:
             result["missingAfter"] = sorted(missing)
@@ -802,7 +805,7 @@ def ensure_prefab_bounds_manifests(
                 run_scene_process([str(helpers.probe), str(bundles), str(output), "--manifest-only"],
                                   work / "probe.log", environment, check_cancelled)
                 manifest = output / "scene_manifest.json"
-                payload = read_json(manifest)
+                payload = read_manifest_fields(manifest, frozenset({"Format", "MeshBounds"}))
                 if payload.get("Format") != "EndfieldSceneProbe/1" or not isinstance(payload.get("MeshBounds"), list):
                     raise ValueError(f"Prefab bounds probe lacks source mesh bounds: path={manifest}")
                 descriptor = describe_file(manifest)

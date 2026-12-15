@@ -16,14 +16,17 @@ import time
 import tempfile
 from typing import Iterator, cast
 
-from endfield_character_cache import CharacterDataCache, source_stamp
+from endfield_character_cache import CharacterDataCache, CharacterSourceStamp, source_stamp
+from extractor_core.digests import sha256_stream
 from endfield_character_catalog import CharacterCatalog, read_character_catalog_cached
 from endfield_character_authoring import (CharacterActionSource, PreparedCharacterAuthoring, read_character_actions,
     prepare_character_authoring, finish_character_authoring)
 from endfield_character_animation_families import CharacterAnimationFamilyError, resolve_animation_family_prefixes
 from endfield_character_selection import CharacterSelection, parse_character_selection
 from endfield_character_npc_catalog import IndependentNpcCatalog, read_independent_npc_catalog, npc_entity_category
-from endfield_character_enemy_index import enemy_index_from_catalog, prepare_enemy_model_index, read_enemy_model_index
+from endfield_character_enemy_index import (
+    enemy_index_from_catalog, enemy_reader_inputs, prepare_enemy_model_index, read_enemy_model_index,
+)
 from endfield_character_npc_animation import resolve_npc_animation_prefixes
 from endfield_character_npc_action_adapter import (
     NpcActionCatalog, npc_cpu_reference_document, public_npc_failure, read_npc_action_catalog, read_npc_cpu_action_references,
@@ -38,7 +41,7 @@ from endfield_character_sources import (
     CharacterSourceContext, game_source_stamps, prepare_character_sources,
     validate_character_storage, verify_game_source,
 )
-from endfield_scene_capacity import system_memory_snapshot
+from endfield_scene_capacity import SystemMemorySnapshot, system_memory_snapshot
 from endfield_scene_export import run_scene_process
 from endfield_scene_resources import write_index
 from webui_character_contract import CharacterRequestError, json_object, required_text, normalize_character_request
@@ -57,6 +60,9 @@ _PATH_DEFAULTS = ("repository_src", "prepare_script", "python", "static_reader",
 _VALUE_DEFAULTS = ("unity_version", "head_bone", "face_right", "face_up", "face_forward", "hair_x", "hair_y", "hair_z")
 _MEMORY_LOCK = threading.Lock()
 _RESERVATIONS: set[str] = set()
+_READER_BYTES: int = 3 * 1024**3
+_COMMIT_HEADROOM: int = 1024**3
+_OVERLAP_COMMIT: int = 2 * _READER_BYTES + _COMMIT_HEADROOM
 
 
 @dataclass(frozen=True)
@@ -64,6 +70,17 @@ class PreparedAuthoringState:
     prepared: PreparedCharacterAuthoring
     action: CharacterActionSource | None
     expression_snapshot: dict[str, object] | None
+
+
+_CatalogSource = tuple[CharacterSourceContext, CharacterCatalog, IndependentNpcCatalog, str]
+
+
+@dataclass(frozen=True)
+class _CatalogSnapshot:
+    generation: str
+    tools: tuple[CharacterSourceStamp, ...]
+    enemy_index: CharacterSourceStamp | None
+    source: _CatalogSource
 
 
 class CharacterServiceError(CharacterRequestError):
@@ -286,15 +303,21 @@ def character_source_pending(probe: dict[str, object], audit: dict[str, object])
     return pending
 
 
+def _reader_capacity(memory: SystemMemorySnapshot, active: int) -> bool:
+    """Allow a single reader to use paging. Require working space for parallel reads."""
+    if active == 0:
+        return memory.available_commit_bytes >= _READER_BYTES + _COMMIT_HEADROOM
+    return (active == 1 and memory.available_commit_bytes >= _OVERLAP_COMMIT
+            and memory.available_physical_bytes >= _READER_BYTES)
+
+
 @contextmanager
 def _character_memory(request_id: str, check_cancelled: CheckCancelled) -> Iterator[None]:
-    """Admit at most two readers while reserving physical and commit headroom."""
+    """Reserve one character reader slot, including concurrent source preparation."""
     while True:
         check_cancelled()
         with _MEMORY_LOCK:
-            memory = system_memory_snapshot()
-            required = (len(_RESERVATIONS) + 1) * 3 * 1024**3 + 1024**3
-            if len(_RESERVATIONS) < 2 and min(memory.available_physical_bytes, memory.available_commit_bytes) >= required:
+            if _reader_capacity(system_memory_snapshot(), len(_RESERVATIONS)):
                 _RESERVATIONS.add(request_id)
                 break
         time.sleep(.2)
@@ -312,6 +335,8 @@ class CharacterService:
         self.config_path = config_path.resolve() if config_path is not None else None
         self._prepare_lock = threading.Lock()
         self._enemy_index_lock = threading.Lock()
+        self._catalog_lock = threading.Lock()
+        self._snapshot: _CatalogSnapshot | None = None
         self._npc_action_bindings: dict[tuple[str, str], str] = {}
         self.config = _read(self.config_path) if self.config_path is not None else None
         if self.config is not None and self.config.get("format") not in {"EndfieldCharacterRuntime/1", "EndfieldCharacterRuntime/2"}:
@@ -415,17 +440,35 @@ class CharacterService:
         context, _ = self._current()
         return context
 
-    def _catalog_source(self) -> tuple[CharacterSourceContext, CharacterCatalog, IndependentNpcCatalog, str]:
-        context, record = self._current()
+    def _catalog_source(self) -> _CatalogSource:
+        """Reuse one immutable catalog only while its prepared source and reader inputs match."""
+        with self._catalog_lock:
+            context, record = self._current()
+            generation = _digest(record)
+            reader = self._enemy_reader()
+            tools = tuple(source_stamp(path) for path in enemy_reader_inputs(reader)) if reader is not None else ()
+            cached = self._snapshot
+            if cached is not None and generation == cached.generation and tools == cached.tools:
+                index = cached.enemy_index
+                if index is None or (Path(index.path).is_file() and source_stamp(Path(index.path)) == index):
+                    return cached.source
+            snapshot = self._load_catalog(context, record, generation, tools)
+            self._snapshot = snapshot
+            return snapshot.source
+
+    def _load_catalog(self, context: CharacterSourceContext, record: dict[str, object], generation: str,
+                      tools: tuple[CharacterSourceStamp, ...]) -> _CatalogSnapshot:
         cache = CharacterDataCache(context.cache_root)
         catalog = read_character_catalog_cached(context.game_root, context.provider_index, cache, _no_cancel)
         enemy_index = self._enemy_model_index(context, _no_cancel, _no_progress)
+        enemy_stamp = source_stamp(enemy_index) if enemy_index is not None else None
         npc = read_independent_npc_catalog(context.game_root, context.provider_index, cache, enemy_index, _no_cancel)
         verify_game_source(context.game_root, cast(list[dict[str, object]], record["game_stamps"]), _no_cancel)
         for name in ("provider_index", "resource_database", "cab_inventory"):
             if asdict(source_stamp(getattr(context, name))) != json_object(record["index_stamps"], "index_stamps").get(name):
                 raise CharacterServiceError("角色资源索引已变化，请重新准备角色数据。")
-        return context, catalog, npc, _digest((catalog.source_identity, npc.source_identity, record["index_stamps"]))
+        identity = _digest((catalog.source_identity, npc.source_identity, record["index_stamps"]))
+        return _CatalogSnapshot(generation, tools, enemy_stamp, (context, catalog, npc, identity))
 
     def _variants(self, catalog: CharacterCatalog) -> dict[str, tuple[str, CharacterSelection]]:
         variants: dict[str, tuple[str, CharacterSelection]] = {}
@@ -575,12 +618,12 @@ class CharacterService:
         override = self._family_override(selection.character_id)
         if override is not None:
             return override
-        npc = read_independent_npc_catalog(context.game_root, context.provider_index,
-                                           CharacterDataCache(context.cache_root), self._enemy_model_index(context, _no_cancel, _no_progress), _no_cancel)
-        matches = tuple(row for row in npc.entries if row.npc_id == selection.character_id
-                        and row.resource_reference.template_id == selection.template_id)
-        if len(matches) == 1:
-            return resolve_npc_animation_prefixes(context, matches[0], (), _no_cancel)
+        if selection.variant == "npc":
+            _, _, npc, _ = self._catalog_source()
+            matches = tuple(row for row in npc.entries if row.npc_id == selection.character_id
+                            and row.resource_reference.template_id == selection.template_id)
+            if len(matches) == 1:
+                return resolve_npc_animation_prefixes(context, matches[0], (), _no_cancel)
         try:
             return resolve_animation_family_prefixes(context, selection.character_id, selection.resource_path, _no_cancel)
         except CharacterAnimationFamilyError as error:
@@ -595,15 +638,21 @@ class CharacterService:
             raise CharacterServiceError("独立 NPC 准备工具未安装，请检查 npc_prepare_script。")
         return path
 
-    def _enemy_model_index(self, context: CharacterSourceContext, check_cancelled: Callable[[], None],
-                           progress: Callable[[str, float, str], None]) -> Path | None:
-        """Use the configured source reader even when optional export tools are absent."""
+    def _enemy_reader(self) -> Path | None:
         config, parent = self._require_config()
         section = config.get("npc_assembly_tools")
         if section is None:
             return None
         raw = json_object(section, "npc_assembly_tools")
-        reader = _path(raw.get("json_reader"), parent, "npc_assembly_tools.json_reader")
+        return _path(raw.get("json_reader"), parent, "npc_assembly_tools.json_reader")
+
+    def _enemy_model_index(self, context: CharacterSourceContext, check_cancelled: Callable[[], None],
+                           progress: Callable[[str, float, str], None]) -> Path | None:
+        """Use the configured source reader even when optional export tools are absent."""
+        reader = self._enemy_reader()
+        if reader is None:
+            return None
+        config, _ = self._require_config()
         defaults = json_object(config.get("export_defaults"), "export_defaults")
         version = defaults.get("unity_version")
         if not isinstance(version, str):
@@ -908,7 +957,8 @@ class CharacterService:
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 500:
             raise CharacterServiceError("动作分页要求 offset >= 0 且 limit 为 1 到 500。")
         context, catalog, npc, identity = self._catalog_source()
-        match = {**self._variants(catalog), **self._npc_variants(npc)}.get(variant_id)
+        variants = self._npc_variants(npc) if selection_id.startswith("independent-npc-") else self._variants(catalog)
+        match = variants.get(variant_id)
         if match is None or match[0] != selection_id:
             raise CharacterServiceError("动作目录的角色变体不属于当前选择，请刷新目录。")
         entries = tuple(row for row in npc.entries if row.npc_id == match[1].character_id
@@ -1018,7 +1068,8 @@ class CharacterService:
         require_character_export_blender(context.blender)
         if request["catalog_id"] != _digest((identity, "catalog/1")) or request["source_identity"] != identity:
             raise CharacterServiceError("角色目录已更新，请刷新后重新选择。")
-        match = {**self._variants(catalog), **self._npc_variants(npc)}.get(str(request["variant_id"]))
+        variants = self._npc_variants(npc) if str(request["selection_id"]).startswith("independent-npc-") else self._variants(catalog)
+        match = variants.get(str(request["variant_id"]))
         if match is None or match[0] != request["selection_id"]:
             raise CharacterServiceError("角色变体不属于当前选择，或尚无可运行的导出入口。")
         if "appearance" in options:
@@ -1306,8 +1357,7 @@ class CharacterService:
             if preparation is not None and preparation.done():
                 preparation.result()
             if overlap_eligible and prepared_ready and preparation is None:
-                memory = system_memory_snapshot()
-                if min(memory.available_physical_bytes, memory.available_commit_bytes) >= 7 * 1024**3:
+                if _reader_capacity(system_memory_snapshot(), 1):
                     overlap_started = time.perf_counter()
                     preparation = pool.submit(self._prepare_authoring, canonical, context, catalog, selection,
                         identity, payload, output_dir, defaults, selected_options, preparation_cancel, preparation_progress)
@@ -1324,7 +1374,7 @@ class CharacterService:
                 raise RuntimeError("Character reader did not finish the independent saved-file audit")
             blend = payload / "build/character.blend"
             with blend.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                digest = sha256_stream(stream)
             if digest != receipt["blend_sha256"]:
                 raise ValueError("Character delivery differs from its reader receipt")
             build = _read(payload / "build/build_receipt.json")
@@ -1358,7 +1408,8 @@ class CharacterService:
                         files, authoring_pending = self._finish_authoring(context, selection, payload, output_dir,
                             defaults, options, state, check_cancelled, progress)
             write_index(output_dir / "authoring_overlap.json", {"format": "EndfieldCharacterAuthoringOverlap/1",
-                "started": overlap_started is not None, "memory_gate_bytes": 7 * 1024**3,
+                "started": overlap_started is not None, "memory_gate_bytes": _OVERLAP_COMMIT,
+                "overlap_physical_bytes": _READER_BYTES,
                 "scope": "Independent source expressions/action preparation overlaps base Blender build; final authoring starts after base reopen."})
         finally:
             stop_preparation.set()
@@ -1545,7 +1596,7 @@ class CharacterService:
         if not blend.is_relative_to(payload.resolve(strict=True)) or blend.suffix != ".blend" or row.get("role") != "character":
             raise ValueError("NPC configuration delivery escapes its source output or is not a character blend")
         with blend.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            digest = sha256_stream(stream)
         if digest != row.get("sha256") or blend.stat().st_size != row.get("bytes"):
             raise ValueError("NPC character artifact differs from its source reopen receipt")
         verified_materials = _verified_npc_material_options(options, receipt)

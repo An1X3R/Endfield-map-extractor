@@ -9,8 +9,9 @@ using Object = AnimeStudio.Object;
 
 internal static partial class Program
 {
-    private const int MaximumTextureWorkers = 4;
+    private const int MaximumTextureWorkers = 8;
     private const int MaximumTextureMemoryMiB = 128;
+    private static readonly HashSet<char> InvalidFileNameChars = Path.GetInvalidFileNameChars().ToHashSet();
     private static readonly MethodInfo ReadAssetsMethod = typeof(AssetsManager).GetMethod(
         "ReadAssets", BindingFlags.Instance | BindingFlags.NonPublic)
         ?? throw new MissingMethodException("AssetsManager.ReadAssets()");
@@ -62,8 +63,8 @@ internal static partial class Program
     {
         var telemetry = new HelperProgress("EndfieldSceneProbe", options.PerformanceReport,
             "load_unpack includes input-file reading and bundle unpacking because AssetsManager.LoadFiles " +
-            "does not expose separate timings; object_parse covers ReadAssets and ProcessAssets in original order. " +
-            "texture_prepare includes serial resource read, decode, image copy and flip. Texture PNG/file duration sums " +
+            "does not expose separate timings. Batched loads also export local textures before cross-file processing. " +
+            "texture_prepare sums resource read, decode, image copy and flip across workers. Texture PNG/file duration sums " +
             "overlap across workers; PNG save includes stream writes and file close, so these nested sums must not be added. " +
             "Stream-write time measures synchronous Stream calls, not physical disk service. " +
             "Encoder owner time includes image disposal; PNG compression level1 prioritizes speed without changing pixels. " +
@@ -134,14 +135,21 @@ internal static partial class Program
             Silent = false,
             SkipProcess = true,
         };
-        telemetry.Publish("load_unpack", 0, files.Length);
-        manager.LoadFiles(files);
-        telemetry.Publish("load_unpack", files.Length, files.Length);
-        var objectCount = manager.assetsFileList.Sum(file => file.m_Objects.Count);
-        telemetry.Publish("object_parse", 0, objectCount);
-        InvokeManagerPhase(ReadAssetsMethod, manager);
-        InvokeManagerPhase(ProcessAssetsMethod, manager);
-        telemetry.Publish("object_parse", objectCount, objectCount);
+        List<ExportRecord>? streamedTextures = null;
+        if (options.IncludeUnreferenced && !options.ManifestOnly && files.Length > SceneBatchSize &&
+            files.All(path => path.EndsWith(".ab", StringComparison.OrdinalIgnoreCase)))
+        {
+            streamedTextures = ExportTextures(LoadSceneBatches(manager, files, telemetry, cancellation),
+                null, output, textureDir, options.TextureWorkers, options.TextureMemoryMiB * 1024L * 1024L,
+                telemetry, cancellation);
+        }
+        else
+        {
+            telemetry.Publish("load_unpack", 0, files.Length);
+            manager.LoadFiles(files);
+            telemetry.Publish("load_unpack", files.Length, files.Length);
+            ParseSceneObjects(manager, manager.assetsFileList, telemetry);
+        }
 
         var allObjects = manager.assetsFileList.SelectMany(f => f.Objects).ToList();
         var gameObjects = allObjects.OfType<GameObject>().ToList();
@@ -318,10 +326,14 @@ internal static partial class Program
         }
         telemetry.Publish("mesh_export", meshRecords.Count, meshTotal);
 
-        var selectedTextures = options.ManifestOnly ? [] : textureRefs
-            .OrderBy(texture => texture.assetsFile.fileName).ThenBy(texture => texture.m_PathID).ToArray();
-        var textureRecords = ExportTextures(selectedTextures, output, textureDir, options.TextureWorkers,
-            options.TextureMemoryMiB * 1024L * 1024L, telemetry, cancellation);
+        var textureRecords = streamedTextures is null
+            ? ExportTextures(options.ManifestOnly ? [] : textureRefs
+                    .OrderBy(texture => texture.assetsFile.fileName).ThenBy(texture => texture.m_PathID),
+                options.ManifestOnly ? 0 : textureRefs.Count, output, textureDir, options.TextureWorkers,
+                options.TextureMemoryMiB * 1024L * 1024L, telemetry, cancellation)
+            : streamedTextures.OrderBy(row => row.Asset.Source).ThenBy(row => row.Asset.PathId).ToList();
+        if (!options.ManifestOnly && textureRecords.Count != textureRefs.Count)
+            throw new InvalidDataException($"Texture selection changed during export: expected={textureRefs.Count}, exported={textureRecords.Count}");
 
         var waterArrayKeys = waterRecords.GlobalConfigs
             .Where(record => !record.NormalMapArray.IsNull)
@@ -400,7 +412,7 @@ internal static partial class Program
         var reportPath = Path.Combine(output, "scene_manifest.json");
         cancellation.ThrowIfCancellationRequested();
         telemetry.Publish("manifest_write", 0, 1);
-        File.WriteAllText(reportPath, JsonSerializer.Serialize(report, JsonOptions), new UTF8Encoding(false));
+        WriteSceneReport(reportPath, report, cancellation);
         telemetry.Publish("manifest_write", 1, 1);
         Console.WriteLine($"Scene manifest: {reportPath}");
         Console.WriteLine(string.Join(", ", report.Summary.Select(x => $"{x.Key}={x.Value}")));
@@ -437,6 +449,24 @@ internal static partial class Program
 
     private static AssetRef ToRef(Object obj) => new(obj.assetsFile.fileName, obj.m_PathID, obj.type.ToString(), obj.Name);
 
+    private static void WriteSceneReport(string path, SceneReport report, CancellationToken cancellation)
+    {
+        // Keep a standard JSON object with one compact property per line for selective reads.
+        var options = new JsonSerializerOptions(JsonOptions) { WriteIndented = false };
+        using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        var separator = "{\n"u8;
+        foreach (var property in typeof(SceneReport).GetProperties(BindingFlags.Instance | BindingFlags.Public))
+        {
+            cancellation.ThrowIfCancellationRequested();
+            stream.Write(separator);
+            JsonSerializer.Serialize(stream, property.Name, options);
+            stream.WriteByte((byte)':');
+            JsonSerializer.Serialize(stream, property.GetValue(report), property.PropertyType, options);
+            separator = ",\n"u8;
+        }
+        stream.Write("\n}"u8);
+    }
+
     private static AssetRef TextureReference(Texture2D texture)
     {
         var fields = texture.ToType() ?? throw new InvalidDataException(
@@ -471,8 +501,7 @@ internal static partial class Program
     private static string Sanitize(string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) return "unnamed";
-        var invalid = Path.GetInvalidFileNameChars().ToHashSet();
-        var chars = value.Select(c => invalid.Contains(c) || char.IsControl(c) ? '_' : c).ToArray();
+        var chars = value.Select(c => InvalidFileNameChars.Contains(c) || char.IsControl(c) ? '_' : c).ToArray();
         var result = new string(chars).Trim().TrimEnd('.');
         return result.Length > 100 ? result[..100] : result;
     }
@@ -486,16 +515,16 @@ internal static partial class Program
         var uvStride = mesh.m_UV0 is { Length: > 0 } ? mesh.m_UV0.Length / mesh.m_VertexCount : 0;
         var normalStride = mesh.m_Normals is { Length: > 0 } ? mesh.m_Normals.Length / mesh.m_VertexCount : 0;
 
-        using var writer = new StreamWriter(path, false, new UTF8Encoding(false));
+        using var writer = new StreamWriter(path, false, new UTF8Encoding(false), 16384);
         writer.WriteLine($"g {Sanitize(mesh.m_Name)}");
         for (var v = 0; v < mesh.m_VertexCount; v++)
-            writer.WriteLine(FormattableString.Invariant($"v {-mesh.m_Vertices[v * vertexStride]} {mesh.m_Vertices[v * vertexStride + 1]} {mesh.m_Vertices[v * vertexStride + 2]}"));
+            writer.WriteLine(string.Create(CultureInfo.InvariantCulture, $"v {-mesh.m_Vertices[v * vertexStride]} {mesh.m_Vertices[v * vertexStride + 1]} {mesh.m_Vertices[v * vertexStride + 2]}"));
         if (uvStride >= 2)
             for (var v = 0; v < mesh.m_VertexCount; v++)
-                writer.WriteLine(FormattableString.Invariant($"vt {mesh.m_UV0![v * uvStride]} {mesh.m_UV0[v * uvStride + 1]}"));
+                writer.WriteLine(string.Create(CultureInfo.InvariantCulture, $"vt {mesh.m_UV0![v * uvStride]} {mesh.m_UV0[v * uvStride + 1]}"));
         if (normalStride >= 3)
             for (var v = 0; v < mesh.m_VertexCount; v++)
-                writer.WriteLine(FormattableString.Invariant($"vn {-mesh.m_Normals![v * normalStride]} {mesh.m_Normals[v * normalStride + 1]} {mesh.m_Normals[v * normalStride + 2]}"));
+                writer.WriteLine(string.Create(CultureInfo.InvariantCulture, $"vn {-mesh.m_Normals![v * normalStride]} {mesh.m_Normals[v * normalStride + 1]} {mesh.m_Normals[v * normalStride + 2]}"));
 
         var firstIndex = 0;
         for (var subMesh = 0; subMesh < mesh.m_SubMeshes.Count; subMesh++)
@@ -527,7 +556,7 @@ internal static partial class Program
         public static Options Parse(string[] args)
         {
             if (args.Length < 2)
-                throw new ArgumentException("Usage: EndfieldSceneProbe <input-file-or-folder> <new-output-folder> [--include-unreferenced] [--manifest-only] [--dump-metadata] [--performance-report PATH] [--texture-workers 1..4] [--texture-memory-mib 1..128]");
+                throw new ArgumentException($"Usage: EndfieldSceneProbe <input-file-or-folder> <new-output-folder> [--include-unreferenced] [--manifest-only] [--dump-metadata] [--performance-report PATH] [--texture-workers 1..{MaximumTextureWorkers}] [--texture-memory-mib 1..{MaximumTextureMemoryMiB}]");
             string? report = null;
             var includeUnreferenced = false;
             var manifestOnly = false;

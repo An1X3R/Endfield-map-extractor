@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Mapping, TypedDict, cast
+from typing import Mapping, TypedDict
 
 from endfield_scene_effects_plan import _PrefabCandidate
 from endfield_scene_io import SceneSourceCacheSlot, cached_scene_source_value
@@ -111,8 +111,7 @@ def source_scene_skin(candidate: _PrefabCandidate, node: Mapping[str, object]) -
     if candidate.data.get("MeshSkinStreamVersion") != 1:
         raise ValueError(f"Prefab skin source streams require exact resource refresh: prefab={candidate.path}")
     mesh_key = reference_key(require_object(node.get("Mesh"), "skinned mesh"))
-    exports = [require_object(value, "mesh export") for value in cast(list[object], candidate.data["MeshExports"])]
-    export = next((value for value in exports if reference_key(require_object(value["Asset"], "mesh export asset")) == mesh_key), None)
+    export = candidate.source.exports.get(mesh_key)
     if export is None or not isinstance(export.get("SkinGeometryFile"), str):
         raise ValueError(f"Prefab native skin geometry unavailable: mesh={mesh_key}, evidence={export}")
     path = resolve_export_path(candidate.manifest.parent / str(export["SkinGeometryFile"]))
@@ -126,9 +125,8 @@ def source_scene_skin(candidate: _PrefabCandidate, node: Mapping[str, object]) -
     bones = skin.get("Bones")
     if not isinstance(bones, list) or len(bones) != len(payload.bind_poses):
         raise ValueError(f"Prefab bone pointers differ from bind poses: mesh={mesh_key}")
-    nodes = [require_object(value, "skin hierarchy node") for value in cast(list[object], candidate.data["Nodes"])]
     transforms = {reference_key(require_object(value["TransformAsset"], "source transform")): reference_key(value)
-                  for value in nodes if value.get("TransformAsset") is not None}
+                  for value in candidate.nodes if value.get("TransformAsset") is not None}
 
     def root_matrix(owner: tuple[str, int]) -> tuple[float, ...]:
         result = tuple(float(row == column) for column in range(4) for row in range(4))

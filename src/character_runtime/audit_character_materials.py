@@ -11,8 +11,26 @@ import sys
 from typing import Callable, Mapping, Sequence
 
 import bpy
+import numpy as np
+from numpy.typing import NDArray
 
 sys.dont_write_bytecode = True
+
+
+def _polygon_words(mesh: bpy.types.Mesh) -> NDArray[np.uint32]:
+    """Pack each polygon as its size and ordered vertex indices, including n-gons."""
+    sizes: NDArray[np.int32] = np.empty(len(mesh.polygons), dtype=np.int32)
+    vertices: NDArray[np.int32] = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.polygons.foreach_get('loop_total', sizes)
+    mesh.loops.foreach_get('vertex_index', vertices)
+    positions: NDArray[np.int64] = np.arange(sizes.size, dtype=np.int64)
+    positions[1:] += np.cumsum(sizes[:-1], dtype=np.int64)
+    words: NDArray[np.uint32] = np.empty(sizes.size + vertices.size, dtype='<u4')
+    corners: NDArray[np.bool_] = np.ones(words.size, dtype=np.bool_)
+    corners[positions] = False
+    words[positions] = sizes
+    words[corners] = vertices
+    return words
 
 
 def _geometry_digest(object_names: Sequence[str], transform_bytes: Callable[[bpy.types.Object], bytes], shape_blocks: Callable[[bpy.types.Object], Sequence[bpy.types.ShapeKey]], visibility: Callable[[bpy.types.Object], tuple[bool, bool, bool]], modifiers: Callable[[bpy.types.Object], Sequence[bpy.types.Modifier]]) -> dict[str, str]:
@@ -26,9 +44,7 @@ def _geometry_digest(object_names: Sequence[str], transform_bytes: Callable[[bpy
             digest.update(struct.pack("<3f", *vertex.co))
             for weight in vertex.groups:
                 digest.update(struct.pack("<If", weight.group, weight.weight))
-        for polygon in obj.data.polygons:
-            indices = tuple(polygon.vertices)
-            digest.update(struct.pack('<' + 'I' * (len(indices) + 1), len(indices), *indices))
+        digest.update(_polygon_words(obj.data))
         for group in obj.vertex_groups:
             digest.update(group.name.encode("utf-8") + b"\0")
         for layer in obj.data.uv_layers:
@@ -37,14 +53,14 @@ def _geometry_digest(object_names: Sequence[str], transform_bytes: Callable[[bpy
             layer.data.foreach_get('uv', coordinates)
             if sys.byteorder != 'little':
                 coordinates.byteswap()
-            digest.update(coordinates.tobytes())
+            digest.update(coordinates)
         for block in shape_blocks(obj):
             digest.update(block.name.encode("utf-8") + b"\0")
             coordinates = array('f', [0.0]) * (len(block.data) * 3)
             block.data.foreach_get('co', coordinates)
             if sys.byteorder != 'little':
                 coordinates.byteswap()
-            digest.update(coordinates.tobytes())
+            digest.update(coordinates)
         for modifier in modifiers(obj):
             digest.update((modifier.name + "|" + modifier.type).encode("utf-8") + b"\0")
             if modifier.type == "ARMATURE":

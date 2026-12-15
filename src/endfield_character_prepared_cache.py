@@ -15,6 +15,7 @@ from uuid import uuid4
 from typing import TypedDict
 
 from endfield_character_cache import CharacterDataCache, CharacterSourceChangedError, CharacterSourceStamp, character_bundle_closure, source_stamp
+from extractor_core.digests import sha256_stream
 from extractor_core.vfs_overlay import resolve_vfs_file
 
 
@@ -92,7 +93,7 @@ def _files(root: Path) -> tuple[Path, ...]:
 
 def _digest(path: Path) -> str:
     with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+        return sha256_stream(stream)
 
 
 def restore_prepared(cache: CharacterDataCache, identity: PreparedCacheIdentity, output: Path,

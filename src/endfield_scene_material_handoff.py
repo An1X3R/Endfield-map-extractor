@@ -151,10 +151,10 @@ def _particle_material_keys(renderer: Mapping[str, object]) -> set[tuple[str, in
 
 
 def _effect_material_keys(plan: Mapping[str, object]) -> set[tuple[str, int]]:
-    from endfield_scene_effects_plan import _PrefabCandidate, _asset, _root_mesh_nodes, _root_pairs
+    from endfield_scene_effects_plan import _PrefabCandidate, _PrefabSource, _asset, _root_mesh_nodes, _root_pairs, prefab_source
 
     keys: set[tuple[str, int]] = set()
-    manifests: dict[Path, dict[str, object]] = {}
+    manifests: dict[Path, _PrefabSource] = {}
     seen: set[tuple[Path, tuple[str, int], str]] = set()
     for value in _array(plan.get("effect_instances", []), "effect_instances"):
         row = require_object(value, "effect instance")
@@ -168,7 +168,7 @@ def _effect_material_keys(plan: Mapping[str, object]) -> set[tuple[str, int]]:
             continue
         seen.add(identity)
         if path not in manifests:
-            manifests[path] = require_object(read_scene_manifest(path), "effect manifest")
+            manifests[path] = prefab_source(require_object(read_scene_manifest(path), "effect manifest"))
         candidate = _PrefabCandidate(_text(row.get("prefab_path"), "effect prefab_path"), root, path, manifests[path])
         if kind != "mesh_renderer":
             for _system, renderer in _root_pairs(candidate):

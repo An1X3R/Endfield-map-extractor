@@ -5,19 +5,23 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import shutil
 import struct
 import tempfile
 from types import MappingProxyType
-from typing import Mapping, TypedDict, cast
+from typing import Iterator, Mapping, TypedDict, cast
+
+from extractor_core.digests import sha256_bytes
 
 
 _MAGIC = b"EFMSEC02"
 _HEADER = struct.Struct("<8sI32s")
 _FORMAT = "EndfieldManifestSections/2"
 _MAX_METADATA_BYTES = 1024 * 1024
+_PROBE_HEADER = b'{\n"Format":"EndfieldSceneProbe/1",\n'
 
 
 class ManifestSectionStoreCorruptError(ValueError):
@@ -58,7 +62,7 @@ class ManifestSections:
                 )
             stream.seek(self._payload_offset + section.offset)
             payload = stream.read(section.length)
-        if len(payload) != section.length or hashlib.sha256(payload).hexdigest() != section.sha256:
+        if len(payload) != section.length or sha256_bytes(payload) != section.sha256:
             raise ManifestSectionStoreCorruptError(
                 f"Manifest section SHA256 differs: path={self.path}, section={key}, bytes={len(payload)}"
             )
@@ -116,11 +120,54 @@ def _load(path: Path, source_identity: str) -> ManifestSections:
     return ManifestSections(path, tuple(sections), payload_offset, size, MappingProxyType(sections))
 
 
-def _write(source: Path, path: Path, source_identity: str) -> None:
+def _probe_ranges(data: mmap.mmap, source: Path) -> Iterator[tuple[str, int, int]]:
+    """Read the property boundaries emitted by WriteSceneReport without decoding nested arrays."""
+    start = 2
+    seen: set[str] = set()
+    while start < len(data):
+        end = data.find(b"\n", start)
+        colon = data.find(b":", start, min(start + 256, end))
+        if colon <= start or end <= colon + 1:
+            raise ValueError(f"Invalid scene report property: source={source}, offset={start}")
+        name: object = json.loads(data[start:colon])
+        if not isinstance(name, str) or not name or name in seen:
+            raise ValueError(f"Invalid or repeated scene report property: source={source}, offset={start}")
+        seen.add(name)
+        if data[end - 1] != ord(","):
+            if end + 2 != len(data) or data[end:] != b"\n}":
+                raise ValueError(f"Invalid scene report terminator: source={source}, offset={end}")
+            yield name, colon + 1, end
+            return
+        yield name, colon + 1, end - 1
+        start = end + 1
+    raise ValueError(f"Truncated scene report: source={source}")
+
+
+def _source_fields(source: Path, requested: frozenset[str]) -> Iterator[tuple[str, object]]:
+    """Yield framed JSON bytes or already decoded values from an older report."""
+    with source.open("rb") as stream:
+        if stream.read(len(_PROBE_HEADER)) == _PROBE_HEADER:
+            with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                for name, start, end in _probe_ranges(data, source):
+                    if not requested or name in requested:
+                        yield name, data[start:end]
+            return
+    # Older exporters wrote a single indented object with no section framing.
     decoded: object = json.loads(source.read_text(encoding="utf-8-sig"))
     if not isinstance(decoded, dict):
         raise ValueError(f"Manifest section source requires a JSON object: path={source}")
-    data = cast(dict[str, object], decoded)
+    for name, value in cast(dict[str, object], decoded).items():
+        if not requested or name in requested:
+            yield name, value
+
+
+def read_manifest_fields(source: Path, requested: frozenset[str]) -> dict[str, object]:
+    """Read selected sections from a scene report without retaining other properties."""
+    return {name: json.loads(value) if isinstance(value, bytes) else value
+            for name, value in _source_fields(source, requested)}
+
+
+def _write(source: Path, path: Path, source_identity: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, payload_name = tempfile.mkstemp(prefix=f"{path.stem}.", suffix=".payload.tmp", dir=path.parent)
     payload_path = Path(payload_name)
@@ -129,13 +176,12 @@ def _write(source: Path, path: Path, source_identity: str) -> None:
         rows: list[_SectionMetadata] = []
         offset = 0
         with os.fdopen(descriptor, "wb") as stream:
-            for name, value in data.items():
-                # Escape lone surrogates while keeping ordinary Unicode compact.
-                payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=True).encode(
-                    "utf-8", errors="backslashreplace"
-                )
+            for name, value in _source_fields(source, frozenset()):
+                payload = value if isinstance(value, bytes) else json.dumps(
+                    value, ensure_ascii=False, separators=(",", ":"), allow_nan=True).encode(
+                        "utf-8", errors="backslashreplace")
                 rows.append({"name": name, "offset": offset, "length": len(payload),
-                             "sha256": hashlib.sha256(payload).hexdigest()})
+                             "sha256": sha256_bytes(payload)})
                 stream.write(payload)
                 offset += len(payload)
         metadata = json.dumps({"format": _FORMAT, "source_identity": source_identity,

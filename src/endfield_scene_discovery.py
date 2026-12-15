@@ -3,22 +3,28 @@ from __future__ import annotations
 
 import hashlib
 import codecs
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from functools import partial
 import inspect
 import json
 import math
 import os
 from pathlib import Path
+import stat
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from typing import cast
 from uuid import uuid4
 
 from endfield_scene_export import run_scene_process
+from endfield_scene_io import resolve_scene_existing_files
+from endfield_scene_manifest_store import read_manifest_fields
 from endfield_scene_resources import PACKAGE_PROVIDER_COVERAGE, describe_file, read_json, validate_scan, write_index
 from endfield_scene_scanner import run_scanner_shards, scan_index_rows, scanner_capacity
 from extractor_core.effects import GROUP_HASH as EFFECT_GROUP_HASH, read_dynamic_scene_effects
 from extractor_core.vfs_overlay import resolve_vfs_file
+from extractor_core.digests import sha256_stream
 from extractor_core.resources import (
     extract_candidate_bundles,
     read_bundle_closure_names,
@@ -28,6 +34,8 @@ from extractor_core.resources import (
 
 Progress = Callable[[float, str, dict[str, object]], None]
 CHECKPOINT_FORMAT = "EndfieldPreparationCheckpoint/1"
+# Pin the v3.9 extraction layout key across I/O-only edits. Change it for new payload semantics.
+_BUNDLE_LAYOUT_KEY = "63ea53460767925a1a3c55727974fca9e32553bbe2b63b91e2d42e3397c7a8b4"
 SCENE_SCAN_CONTAINERS = ("assets/", "packages/")
 
 
@@ -132,6 +140,47 @@ def observe_helper(command: list[str], log: Path, temporary: Path,
         drain()
 
 
+def _stage_files(root: Path) -> Iterator[Path]:
+    """Enumerate generated files without a second stat call for every directory entry."""
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                if os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise ValueError(f"Checkpoint directory is a reparse point: {entry.path}")
+                yield from _stage_files(Path(entry.path))
+            elif entry.is_file():
+                yield Path(entry.path)
+
+
+def _stage_artifact(stage: Path, source: Path) -> dict[str, object]:
+    if not source.is_relative_to(stage):
+        raise ValueError(f"Checkpoint artifact escapes its stage: {source}")
+    with source.open("rb") as stream:
+        digest = sha256_stream(stream).upper()
+        size = stream.tell()
+    return {"path": str(source), "bytes": size, "sha256": digest}
+
+
+def _stage_artifacts(stage: Path, files: Sequence[Path],
+                     check_cancelled: Callable[[], None]) -> Iterator[dict[str, object]]:
+    """Preserve source order and keep cancellation on the owning thread."""
+    describe = partial(_stage_artifact, stage.resolve())
+    if len(files) <= 6:
+        for file in files:
+            check_cancelled()
+            yield describe(file.resolve())
+        return
+    check_cancelled()
+    resolved = resolve_scene_existing_files(tuple(files))
+    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="checkpoint") as pool:
+        for start in range(0, len(files), 128):
+            check_cancelled()
+            # Resolve missing entries individually to preserve their exact filesystem errors.
+            batch = (resolved.get(str(file)) or file.resolve() for file in files[start:start + 128])
+            yield from pool.map(describe, batch)
+    check_cancelled()
+
+
 def read_checkpoint(path: Path, source_identity: str,
                     check_cancelled: Callable[[], None]) -> tuple[dict[str, object] | None, str]:
     if not path.is_file():
@@ -143,15 +192,17 @@ def read_checkpoint(path: Path, source_identity: str,
     outputs = data.get("outputs")
     if not isinstance(rows, list) or not rows or not isinstance(outputs, dict):
         raise ValueError(f"Invalid preparation checkpoint: {path}")
+    files: list[Path] = []
     for row in rows:
-        check_cancelled()
         if not isinstance(row, dict) or not isinstance(row.get("path"), str):
             raise ValueError(f"Invalid checkpoint artifact: {path}")
-        artifact = Path(row["path"]).resolve()
-        if not artifact.is_relative_to(path.parent.resolve()):
-            raise ValueError(f"Checkpoint artifact escapes its stage: {artifact}")
-        if not artifact.is_file() or describe_file(artifact) != row:
-            return None, f"output_changed:{artifact}"
+        files.append(Path(row["path"]))
+    try:
+        for row, descriptor in zip(rows, _stage_artifacts(path.parent, files, check_cancelled), strict=True):
+            if descriptor != row:
+                return None, f"output_changed:{descriptor['path']}"
+    except (FileNotFoundError, IsADirectoryError) as error:
+        return None, f"output_changed:{error.filename}"
     for name in ("scannerResults", "cabInventory", "manifest", "performance"):
         if name in outputs and outputs[name] not in rows:
             raise ValueError(f"Checkpoint output is not a verified artifact: {name} in {path}")
@@ -161,8 +212,8 @@ def read_checkpoint(path: Path, source_identity: str,
         root = Path(outputs["root"]).resolve()
         if not root.is_relative_to(path.parent.resolve()) or not root.is_dir():
             raise ValueError(f"Checkpoint bundle root escapes or is missing: {root}")
-        actual = {str(file.resolve()) for file in root.rglob("*") if file.is_file()}
-        expected = {str(Path(row["path"]).resolve()) for row in rows}
+        actual = {str(file) for file in _stage_files(root)}
+        expected = {row["path"] for row in rows}
         if actual != expected:
             return None, f"output_inventory_changed:{root}"
     return cast(dict[str, object], outputs), "verified"
@@ -170,12 +221,8 @@ def read_checkpoint(path: Path, source_identity: str,
 
 def complete_checkpoint(path: Path, source_identity: str, outputs: dict[str, object],
                         files: tuple[Path, ...], check_cancelled: Callable[[], None]) -> None:
-    artifacts = []
-    for file in files:
-        check_cancelled()
-        if not file.resolve().is_relative_to(path.parent.resolve()):
-            raise ValueError(f"Checkpoint output escapes its stage: {file}")
-        artifacts.append(describe_file(file.resolve()))
+    artifacts = list(_stage_artifacts(path.parent, files, check_cancelled))
+    check_cancelled()
     write_index(path, {"format": CHECKPOINT_FORMAT, "sourceIdentity": source_identity,
                        "outputs": outputs, "artifacts": artifacts})
 
@@ -295,18 +342,24 @@ def discovery(run_root: Path, log_root: Path, scan_index: Path, database: Path, 
     roots = {map_id: sorted(set(values) | set(effect_roots[map_id])) for map_id, values in roots.items()}
     names, closure = read_bundle_closure_names(roots, cab)
     probe_tool = tool_identity(probe)
-    extractor_version = identity(inspect.getsource(extract_candidate_bundles))
     maps: dict[str, object] = {}
     for number, map_id in enumerate(("map01", "map02")):
         check_cancelled()
         base = 0.4 + number * 0.28
-        bundle_source = identity({"database": database_hash, "names": names[map_id], "extractor": extractor_version})
+        bundle_source = identity({"database": database_hash, "names": names[map_id], "extractor": _BUNDLE_LAYOUT_KEY})
         bundle_state, bundle_work = stage_work(root, map_id + "_bundles")
         bundle, reason = read_checkpoint(bundle_state, bundle_source, check_cancelled)
         if bundle is None:
             progress(base, f"Preparing exact bundles for {map_id}", {"checkpoint": map_id + "_bundles", "reuse": reason})
 
+            last_step = -1
+
             def extraction_progress(phase: str, value: float, message: str, details: object) -> None:
+                nonlocal last_step
+                step = int(value * 1000)
+                if step == last_step:
+                    return
+                last_step = step
                 progress(base + value * 0.07, message, {"sourcePhase": phase, "counts": details})
 
             def cancelled() -> bool:
@@ -316,7 +369,7 @@ def discovery(run_root: Path, log_root: Path, scan_index: Path, database: Path, 
             meta = extract_candidate_bundles(database, vfs, names[map_id], bundle_work,
                                              progress=extraction_progress, cancelled=cancelled)
             bundle = {"root": str(bundle_work), "meta": meta}
-            files = tuple(sorted(path for path in bundle_work.rglob("*") if path.is_file()))
+            files = tuple(sorted(_stage_files(bundle_work)))
             if files:
                 complete_checkpoint(bundle_state, bundle_source, bundle, files, check_cancelled)
         else:
@@ -341,11 +394,11 @@ def discovery(run_root: Path, log_root: Path, scan_index: Path, database: Path, 
                 observe_helper([str(probe), str(bundle["root"]), str(output), "--include-unreferenced",
                                 "--performance-report", str(performance)], log, probe_work / "temp", check_cancelled, probe_progress)
                 scene = output / "scene_manifest.json"
-                if read_json(scene).get("Format") != "EndfieldSceneProbe/1":
+                if read_manifest_fields(scene, frozenset({"Format"})).get("Format") != "EndfieldSceneProbe/1":
                     raise ValueError(f"Invalid SceneProbe output: {scene}")
                 parsed = {"manifest": describe_file(scene), "console": describe_file(log),
                           "performance": describe_file(performance)}
-                files = tuple(sorted(path for path in output.rglob("*") if path.is_file())) + (performance,)
+                files = tuple(sorted(_stage_files(output))) + (performance,)
                 complete_checkpoint(probe_state, probe_source, parsed, files, check_cancelled)
             else:
                 reused.append(map_id + "_probe")

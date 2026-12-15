@@ -240,10 +240,10 @@ def apply_authoring(request: AuthoringRequest, cache_root: Path | None) -> dict[
         else:
             raise TypeError('Unsupported typed native expression replay')
     verify_invariants(preserved, names)
-    verify_preserved_shapes(original_shapes, names)
+    all_shapes = verify_preserved_shapes(original_shapes, names)
     return {'format': 'EndfieldCharacterAuthoring/1', 'character_id': request.character_id, 'identity': identity,
             'source_meshes': names, 'preserved': preserved, 'original_shapes': original_shapes,
-            'all_shapes': shape_signatures(names), 'basic_expressions': basic,
+            'all_shapes': all_shapes, 'basic_expressions': basic,
             'independent_expression_tables': independent_tables,
             'restored_source_bones': leaf_restoration, 'animations': animations,
             'native_expression_replays': native_replays,
@@ -252,12 +252,10 @@ def apply_authoring(request: AuthoringRequest, cache_root: Path | None) -> dict[
 
 
 def verify_authoring(report: dict[str, object]) -> dict[str, object]:
-    from character_authoring_validation import shape_signatures, verify_invariants, verify_preserved_shapes
+    from character_authoring_validation import verify_invariants, verify_preserved_shapes
 
     names = tuple(text(name, 'source mesh') for name in report['source_meshes'])
-    verify_invariants(record(report['preserved'], 'invariants'), names)
-    verify_preserved_shapes(report['original_shapes'], names)
-    if shape_signatures(names) != report['all_shapes']:
+    if verify_preserved_shapes(report['original_shapes'], names) != report['all_shapes']:
         raise AssertionError('Baked shape data changed after saving')
     basic_checks = None
     if report['basic_expressions'] is not None:

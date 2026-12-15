@@ -47,7 +47,9 @@ class DynamicModelTests(unittest.TestCase):
             self.assertEqual(struct.pack("<q", expected[16]).hex(), row.path_hash_hex)
             self.assertEqual(expected[17:20], row.visibility_center)
             self.assertEqual(expected[20:], (row.base_radius, row.min_distance, row.importance))
-            self.assertEqual(data[row.record_offset:row.record_offset + 96].hex(), row.raw_record_hex)
+            stride = len(row.raw_record_hex) // 2
+            self.assertIn(stride, (96, 104))
+            self.assertEqual(data[row.record_offset:row.record_offset + stride].hex(), row.raw_record_hex)
         for relative_offset, value in ((16, math.nan), (84, -1.), (88, -1.)):
             corrupt = bytearray(data)
             struct.pack_into("<f", corrupt, rows[0].record_offset + relative_offset, value)

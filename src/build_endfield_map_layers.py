@@ -376,6 +376,7 @@ def build_instance_layer(
                             "evidenceId": database_evidence,
                         },
                     }
+                    validate_layer_record(record)
                     category_counts[asset["category"]] += 1
                     binding_counts[binding_status] += 1
                     level_binding_counts[level_status] += 1
@@ -498,6 +499,7 @@ def build_instance_layer(
     sample_sink[f"{map_id}.instances.mapped"] = first_mapped
     sample_sink[f"{map_id}.instances.unmapped"] = first_unmapped
     return {
+        "validatedIndexSha256": sha256_json(index),
         "indexPath": _relative(index_path, output_root),
         "recordCount": record_count,
         "sourceRecordCount": source_record_count,
@@ -1970,6 +1972,12 @@ def _manifest_layer(
 
 
 def build_all(config: BuildConfig) -> dict[str, Any]:
+    summary, _ = build_with_instance_receipts(config)
+    return summary
+
+
+def build_with_instance_receipts(config: BuildConfig) -> tuple[dict[str, object], dict[str, str]]:
+    """Keep the digests of freshly validated instance indexes in the current process only."""
     if not all((config.map01_instances, config.map01_assets, config.map02_instances, config.map02_assets)):
         raise ValueError("Both maps require instances and asset-resolution databases")
     output_root = ensure_new_output_root(
@@ -2262,7 +2270,8 @@ def build_all(config: BuildConfig) -> dict[str, Any]:
         },
     }
     write_json(output_root / "build_summary.json", summary)
-    return summary
+    return summary, {"map01": map01_instances["validatedIndexSha256"],
+                     "map02": map02_instances["validatedIndexSha256"]}
 
 
 def main() -> int:

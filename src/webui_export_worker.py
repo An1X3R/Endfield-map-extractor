@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections import deque
 import gzip
-import hashlib
 import json
 import math
 import os
@@ -16,7 +15,7 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from endfield_runtime_config import (
     RuntimeConfig,
@@ -25,6 +24,7 @@ from endfield_runtime_config import (
     load_runtime_config,
     path_hint,
 )
+from extractor_core.digests import sha256_path
 from extractor_core.scene_identity import static_level_namespace
 from webui_export_contract_v2 import canonicalize_job, estimate_workload
 from webui_job_store import JobStore
@@ -103,11 +103,7 @@ def read_json(path: Path) -> dict[str, Any]:
 
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest().upper()
+    return sha256_path(path).upper()
 
 
 def safe_child(root: Path, relative: str) -> Path:
@@ -376,6 +372,15 @@ class ExportCoordinator:
         if self.store.cancel_requested(job_id):
             raise JobCancelled(job_id)
 
+    def _cancellation_check(self, job_id: str) -> Callable[[], None]:
+        requested = self.store.cancellation_probe(job_id)
+
+        def check() -> None:
+            if requested():
+                raise JobCancelled(job_id)
+
+        return check
+
     def _load_dataset(self) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         return load_audited_dataset(self.stage119_root)
 
@@ -392,9 +397,9 @@ class ExportCoordinator:
         count = 0
         with gzip.open(output, "xt", encoding="utf-8", newline="\n") as stream:
             for record in records:
-                self._check_cancelled(job_id)
                 stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
                 count += 1
+        self._check_cancelled(job_id)
         return {
             "path": output.name,
             "recordCount": count,
@@ -410,11 +415,12 @@ class ExportCoordinator:
         job_id: str,
         static_namespace: int | None,
     ) -> Iterable[dict[str, Any]]:
+        check = self._cancellation_check(job_id)
         for shard in index.get("shards") or []:
             if shard.get("sectorKey") not in sectors:
                 continue
             for record in iter_jsonl_gzip(safe_child(self.stage119_root, str(shard["path"]))):
-                self._check_cancelled(job_id)
+                check()
                 if static_namespace is not None:
                     entity_id = _parse_static_instance_entity_id(record.get("instanceId"))
                     if entity_id >> 27 != static_namespace:
@@ -431,8 +437,9 @@ class ExportCoordinator:
         relative = records_path(index)
         if not relative:
             return
+        check = self._cancellation_check(job_id)
         for record in iter_jsonl_gzip(safe_child(self.stage119_root, relative)):
-            self._check_cancelled(job_id)
+            check()
             if sectors.intersection(record.get("sectorKeys") or []):
                 yield record
 
@@ -442,11 +449,12 @@ class ExportCoordinator:
         sectors: set[str],
         job_id: str,
     ) -> Iterable[dict[str, Any]]:
+        check = self._cancellation_check(job_id)
         for shard in index.get("roadShards") or []:
             if shard.get("sectorKey") not in sectors:
                 continue
             for record in iter_jsonl_gzip(safe_child(self.stage119_root, str(shard["path"]))):
-                self._check_cancelled(job_id)
+                check()
                 if record.get("category") == "road":
                     yield record
 
@@ -556,7 +564,7 @@ class ExportCoordinator:
                 from endfield_scene_export import build_scene_exports
                 scene_artifacts = build_scene_exports(
                     self.runtime_config.path, canonical, output_dir,
-                    lambda: self._check_cancelled(job_id),
+                    self._cancellation_check(job_id),
                     lambda value, message: self.store.update_progress(
                         job_id, phase="building", progress=0.24 + value * 0.66, message=message),
                 )

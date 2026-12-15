@@ -40,6 +40,7 @@ def _signature_parts(tree: bpy.types.NodeTree) -> list[SignaturePart]:
     """Retain the exact legacy byte stream and label every contribution."""
     parts: list[SignaturePart] = [{'field': 'tree_name', 'payload': tree.name + '\0'}]
     driver_paths = frozenset(curve.data_path for curve in tree.animation_data.drivers) if tree.animation_data else frozenset()
+    driven_nodes = frozenset(path.rpartition('.inputs[')[0] for path in driver_paths if path.endswith('.default_value'))
     if tree.animation_data:
         for index, curve in enumerate(tree.animation_data.drivers):
             prefix = f'driver[{index}]'
@@ -56,12 +57,13 @@ def _signature_parts(tree: bpy.types.NodeTree) -> list[SignaturePart]:
             parts.append({'field': prefix + '.node_tree', 'payload': node.node_tree.name})
         if node.type == 'TEX_IMAGE' and node.image:
             parts.append({'field': prefix + '.image', 'payload': node.image.name})
+        has_driver = bool(driven_nodes) and node.path_from_id() in driven_nodes
         for index, socket in enumerate(node.inputs):
             if not hasattr(socket, 'default_value'):
                 continue
             field = f'{prefix}.input[{index}:{socket.identifier}].default_value'
-            path = socket.path_from_id('default_value')
-            if path in driver_paths:
+            path = socket.path_from_id('default_value') if has_driver else None
+            if path is not None and path in driver_paths:
                 payload = 'DRIVEN:' + path
             else:
                 value = socket.default_value
@@ -163,13 +165,19 @@ def shape_signatures(names: tuple[str, ...]) -> dict[str, dict[str, str]]:
             block.data.foreach_get('co', coordinates)
             if sys.byteorder != 'little':
                 coordinates.byteswap()
-            digest.update(coordinates.tobytes())
+            digest.update(coordinates)
             result[name][block.name] = digest.hexdigest()
     return result
 
 
 def character_invariants(names: tuple[str, ...]) -> dict[str, object]:
-    images = {image.name: hashlib.sha256(image.packed_file.data).hexdigest()
+    return invariants_with_material_digest(names, material_signature())
+
+
+def invariants_with_material_digest(names: tuple[str, ...], material_digest: str) -> dict[str, object]:
+    """Reuse a signature captured from the same Blender state as the other invariants."""
+    from extractor_core.digests import sha256_bytes
+    images = {image.name: sha256_bytes(image.packed_file.data)
               for image in bpy.data.images if image.packed_file is not None}
     rigs = {}
     for obj in bpy.data.objects:
@@ -182,17 +190,18 @@ def character_invariants(names: tuple[str, ...]) -> dict[str, object]:
                 digest.update(struct.pack('<4f', *row))
         rigs[obj.name] = digest.hexdigest()
     return {'geometry_uv_skin_modifiers_visibility': source_geometry_without_shapes(names),
-            'material_graph_static_inputs_and_drivers': material_signature(),
+            'material_graph_static_inputs_and_drivers': material_digest,
             'material_animation': material_animation_signature(),
             'packed_images': images, 'rig_bones_and_rest': rigs}
 
 
-def verify_preserved_shapes(original: dict[str, dict[str, str]], names: tuple[str, ...]) -> None:
+def verify_preserved_shapes(original: dict[str, dict[str, str]], names: tuple[str, ...]) -> dict[str, dict[str, str]]:
     current = shape_signatures(names)
     for obj, shapes in original.items():
         for name, digest in shapes.items():
             if current[obj].get(name) != digest:
                 raise AssertionError(f'Original shape changed or disappeared: object={obj}, shape={name}')
+    return current
 
 
 def verify_invariants(expected: dict[str, object], names: tuple[str, ...]) -> None:

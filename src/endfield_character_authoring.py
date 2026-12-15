@@ -11,6 +11,7 @@ from pathlib import Path
 import sqlite3
 
 from endfield_character_bundle_inputs import prepare_provider_bundles
+from extractor_core.digests import sha256_stream
 from endfield_character_cache import CharacterDataCache
 from endfield_character_catalog import CharacterPrefabTemplate, CharacterResourceProvider, _provider_details
 from endfield_character_expression_tables import build_expression_table_catalog, make_expression_table_bake_manifest, plan_expression_tables
@@ -91,7 +92,7 @@ def _file_record(path: Path, root: Path, role: str) -> dict[str, object]:
     if not resolved.is_relative_to(root.resolve(strict=True)):
         raise ValueError("Authoring artifact escapes the job output")
     with resolved.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = sha256_stream(stream)
     return {"relative_path": resolved.relative_to(root.resolve()).as_posix(), "role": role,
             "bytes": resolved.stat().st_size, "sha256": digest}
 

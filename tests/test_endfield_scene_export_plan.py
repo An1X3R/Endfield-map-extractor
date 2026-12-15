@@ -11,9 +11,11 @@ from contextlib import closing
 from pathlib import Path
 
 from endfield_scene_export_plan import (
+    Bounds,
     _manifest_index,
     _merge_mesh_exports,
     _require_static_mesh_export,
+    _selection_instances,
     _static_required_resource_paths,
     _water_global_resource_path,
     load_scene_export_plan,
@@ -26,6 +28,34 @@ from webui_source_contract import selected_static_categories
 
 
 class PortableScenePlanTests(unittest.TestCase):
+    def test_selection_shares_static_sources_and_rechecks_database_and_decal_window(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "instances.sqlite"
+            window: Bounds = {"xmin": 0.0, "xmax": 128.0, "zmin": 0.0, "zmax": 128.0}
+            with closing(sqlite3.connect(path)) as database:
+                database.execute("CREATE TABLE instances (entity_id INTEGER PRIMARY KEY, entity_base TEXT, "
+                                 "matrix_type INTEGER, matrix_col_major BLOB, source_path TEXT, "
+                                 "group_index INTEGER, entity_index INTEGER, x REAL, z REAL)")
+                database.executemany("INSERT INTO instances VALUES (?,?,?,zeroblob(64),'grid',0,0,?,4)",
+                                     [(1, "tree", 18, -9), (2, "HLOD0_1", 18, 5),
+                                      (3, "decal", 27, 0), (4, "decal", 27, 128)])
+                database.commit()
+            expanded: Bounds = {**window, "xmax": 256.0}
+            with scene_io_session():
+                first = _selection_instances(path, None, window, lambda: None)
+                self.assertIs(first, _selection_instances(path, None, window, lambda: None))
+                self.assertEqual([1], [item[0] for item in first.by_source["grid"]])
+                self.assertEqual(((5.0, 4.0),), first.hlod_origins)
+                self.assertEqual([3], [item[0] for item in first.decals])
+                decals = _selection_instances(path, frozenset(), expanded, lambda: None)
+                self.assertFalse(decals.by_source)
+                self.assertEqual([3, 4], [item[0] for item in decals.decals])
+                with closing(sqlite3.connect(path)) as database:
+                    database.execute("DELETE FROM instances WHERE entity_id=4")
+                    database.commit()
+                current = _selection_instances(path, frozenset(), expanded, lambda: None)
+                self.assertEqual([3], [item[0] for item in current.decals])
+
     def test_static_mesh_parts_preserve_entity_identity_and_require_the_complete_source_set(self) -> None:
         from copy import deepcopy
 

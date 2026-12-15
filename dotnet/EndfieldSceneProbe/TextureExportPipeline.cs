@@ -10,10 +10,13 @@ internal static partial class Program
     private const PngCompressionLevel TexturePngCompressionLevel = PngCompressionLevel.Level1;
     private sealed record TextureEncodingResult(ExportRecord Record, TimeSpan SaveDuration,
         TimeSpan OpenDuration, TimeSpan WriteDuration, TimeSpan CloseDuration,
-        TimeSpan RenameDuration, long WriteCalls, long WrittenBytes, TimeSpan OwnerDuration);
+        TimeSpan RenameDuration, long WriteCalls, long WrittenBytes, TimeSpan OwnerDuration)
+    {
+        public TimeSpan PrepareDuration { get; init; }
+    }
     private sealed record PendingTexture(int Index, Task<TextureEncodingResult> Result, long PixelBytes);
 
-    private static List<ExportRecord> ExportTextures(Texture2D[] textures, string output, string textureDir,
+    private static List<ExportRecord> ExportTextures(IEnumerable<Texture2D> textures, int? total, string output, string textureDir,
         int workers, long pixelBudget, HelperProgress telemetry, CancellationToken cancellation)
     {
         if (workers is < 1 or > MaximumTextureWorkers)
@@ -23,7 +26,7 @@ internal static partial class Program
             throw new ArgumentOutOfRangeException(nameof(pixelBudget), pixelBudget,
                 $"Texture pixel budget must be between 1 and {MaximumTextureMemoryMiB} MiB");
         cancellation.ThrowIfCancellationRequested();
-        var records = new ExportRecord?[textures.Length];
+        var records = new List<ExportRecord?>(total ?? 0);
         var completedCount = 0;
         var pending = new List<PendingTexture>(workers);
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -37,13 +40,15 @@ internal static partial class Program
         long outOfOrderCompletions = 0;
         long workerSlotWaits = 0;
         long pixelBudgetWaits = 0;
+        long independentCount = 0;
         var sourceFormats = new Dictionary<TextureFormat, long>();
         var initialAllocated = GC.GetTotalAllocatedBytes(false);
         var initialGcPause = GC.GetTotalPauseDuration();
         var initialCollections = Enumerable.Range(0, 3).Select(GC.CollectionCount).ToArray();
         var started = Stopwatch.GetTimestamp();
         ExceptionDispatchInfo? failure = null;
-        telemetry.Publish("texture_export", 0, textures.Length);
+        if (total.HasValue)
+            telemetry.Publish("texture_export", 0, total);
         PublishTextureMemory(telemetry, "before");
 
         void RecordCompletion(int index, TextureEncodingResult result)
@@ -52,6 +57,7 @@ internal static partial class Program
                 throw new InvalidOperationException($"Texture result was completed twice: index={index}");
             records[index] = result.Record;
             completedCount++;
+            telemetry.AddPhaseDuration("texture_prepare", result.PrepareDuration);
             telemetry.AddPhaseDuration("texture_png_save_sum", result.SaveDuration);
             telemetry.AddPhaseDuration("texture_encoder_owner_sum", result.OwnerDuration);
             telemetry.AddPhaseDuration("texture_file_open_sum", result.OpenDuration);
@@ -60,21 +66,22 @@ internal static partial class Program
             telemetry.AddPhaseDuration("texture_rename_sum", result.RenameDuration);
             writeCalls += result.WriteCalls;
             writtenBytes += result.WrittenBytes;
-            if (failure is null && completedCount % 100 == 0)
-                telemetry.Publish("texture_export", completedCount, textures.Length);
+            if (failure is null && total.HasValue && completedCount % 100 == 0)
+                telemetry.Publish("texture_export", completedCount, total);
         }
 
         try
         {
-            for (var index = 0; index < textures.Length; index++)
+            foreach (var texture in textures)
             {
-                var texture = textures[index];
+                var index = records.Count;
+                records.Add(null);
                 sourceFormats[texture.m_TextureFormat] = sourceFormats.GetValueOrDefault(texture.m_TextureFormat) + 1;
                 cancellation.ThrowIfCancellationRequested();
                 var bytes = texture.m_Width > 0 && texture.m_Height > 0
                     ? checked((long)texture.m_Width * texture.m_Height * 4) : 0;
                 oversizedImages += bytes > pixelBudget ? 1 : 0;
-                // Decode reads shared ResourceReader positions; only independent images enter workers.
+                // Readers with shared positions must finish decoding on the producer thread.
                 // An image larger than the budget drains the queue and runs alone.
                 while (pending.Count > 0 && (pending.Count >= workers || pendingBytes + bytes > pixelBudget))
                 {
@@ -94,7 +101,19 @@ internal static partial class Program
                 var path = Path.Combine(textureDir, UniqueFileName(texture, ".png"));
                 if (!paths.Add(path))
                     throw new IOException($"Texture output identity collides: source={texture.assetsFile.fileName}, pathId={texture.m_PathID}, path={path}");
-                var task = PrepareTextureEncoding(texture, output, path, telemetry, cancellation);
+                var reference = TextureReference(texture);
+                var pixels = IndependentTextureData(texture);
+                Task<TextureEncodingResult> task;
+                if (pixels.Array is not null)
+                {
+                    independentCount++;
+                    task = Task.Run(() => EncodeIndependentTexture(texture, pixels, reference, output, path, cancellation));
+                }
+                else
+                {
+                    var decoded = DecodeTexture(texture);
+                    task = Task.Run(() => WriteDecodedTexture(decoded, reference, output, path, cancellation));
+                }
                 pending.Add(new PendingTexture(index, task, bytes));
                 pendingBytes += bytes;
                 peakPendingBytes = Math.Max(peakPendingBytes, pendingBytes);
@@ -126,8 +145,10 @@ internal static partial class Program
                     failure ??= ExceptionDispatchInfo.Capture(error);
                 }
             }
-            telemetry.AddPhaseDuration("texture_export_wall", Stopwatch.GetElapsedTime(started));
+            telemetry.AddPhaseDuration(total.HasValue ? "texture_export_wall" : "load_parse_and_texture_wall",
+                Stopwatch.GetElapsedTime(started));
             telemetry.SetPhaseCounter("texture_peak_pending_images", peakPendingCount);
+            telemetry.SetPhaseCounter("texture_independent_count", independentCount);
             telemetry.SetPhaseCounter("texture_peak_pending_images_with_oversized_image", peakPendingWithOversizedImage);
             telemetry.SetPhaseCounter("texture_peak_pending_pixel_bytes", peakPendingBytes);
             telemetry.SetPhaseCounter("texture_oversized_images_admitted_alone", oversizedImages);
@@ -147,7 +168,7 @@ internal static partial class Program
         }
         failure?.Throw();
         cancellation.ThrowIfCancellationRequested();
-        telemetry.Publish("texture_export", completedCount, textures.Length);
+        telemetry.Publish("texture_export", completedCount, total ?? records.Count);
         return records.Select((record, index) => record ?? throw new InvalidOperationException(
             $"Texture export result is missing: index={index}")).ToList();
     }
@@ -172,31 +193,62 @@ internal static partial class Program
         telemetry.SetPhaseCounter($"texture_last_gc_committed_{phase}_bytes", memory.TotalCommittedBytes);
     }
 
-    private static Task<TextureEncodingResult> PrepareTextureEncoding(Texture2D texture, string output, string path,
-        HelperProgress telemetry, CancellationToken cancellation)
+    private static ArraySegment<byte> IndependentTextureData(Texture2D texture)
     {
-        var started = Stopwatch.GetTimestamp();
-        var reference = TextureReference(texture);
-        Image<Bgra32>? image;
+        var data = texture.m_StreamData;
+        if (string.IsNullOrEmpty(data?.path) || data.size == 0 ||
+            !ResourceReaders(texture.assetsFile.assetsManager).TryGetValue(Path.GetFileName(data.path), out var resource) ||
+            resource.BaseStream is not MemoryStream stream || !stream.TryGetBuffer(out var bytes))
+            return default;
+        if (data.offset < 0 || data.offset > bytes.Count - (long)data.size)
+            throw new InvalidDataException($"Texture stream range outside resource: path={data.path}, offset={data.offset}, size={data.size}, available={bytes.Count}");
+        return bytes.Slice((int)data.offset, (int)data.size);
+    }
+
+    private static TextureEncodingResult EncodeIndependentTexture(Texture2D texture, ArraySegment<byte> pixels,
+        AssetRef reference, string output, string path, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        // Each texture has one queue owner. The immutable slice outlives the batch's shared reader.
+        using var source = new BinaryReader(new MemoryStream(pixels.Array!, pixels.Offset, pixels.Count, writable: false));
+        var original = texture.image_data;
+        (Image<Bgra32>? Image, string? Error, TimeSpan Duration) decoded;
         try
         {
-            image = texture.ConvertToImage(true);
-        }
-        catch (Exception error) when (error is not OperationCanceledException)
-        {
-            return Task.FromResult(new TextureEncodingResult(new ExportRecord(reference, null, error.Message),
-                TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, 0, 0, TimeSpan.Zero));
+            texture.image_data = new ResourceReader(source, 0, pixels.Count);
+            decoded = DecodeTexture(texture);
         }
         finally
         {
-            // Includes shared-resource reading, decoding, image copying and the vertical flip.
-            telemetry.AddPhaseDuration("texture_prepare", Stopwatch.GetElapsedTime(started));
+            texture.image_data = original;
         }
-        if (image is null)
-            return Task.FromResult(new TextureEncodingResult(new ExportRecord(reference, null, "Texture decoder returned no image"),
-                TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, 0, 0, TimeSpan.Zero));
-        // Do not pass the token to Task.Run: even a cancelled queued task must enter and dispose its image.
-        return Task.Run(() => WriteTextureImage(image, reference, output, path, cancellation));
+        return WriteDecodedTexture(decoded, reference, output, path, cancellation);
+    }
+
+    private static (Image<Bgra32>? Image, string? Error, TimeSpan Duration) DecodeTexture(Texture2D texture)
+    {
+        var started = Stopwatch.GetTimestamp();
+        try
+        {
+            var image = texture.ConvertToImage(true);
+            return (image, image is null ? "Texture decoder returned no image" : null, Stopwatch.GetElapsedTime(started));
+        }
+        catch (Exception error) when (error is InvalidDataException or IOException or NotSupportedException
+            or ArgumentException or OverflowException or InvalidOperationException or InvalidImageContentException)
+        {
+            return (null, error.Message, Stopwatch.GetElapsedTime(started));
+        }
+    }
+
+    private static TextureEncodingResult WriteDecodedTexture(
+        (Image<Bgra32>? Image, string? Error, TimeSpan Duration) decoded,
+        AssetRef reference, string output, string path, CancellationToken cancellation)
+    {
+        var result = decoded.Image is null
+            ? new TextureEncodingResult(new ExportRecord(reference, null, decoded.Error),
+                TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, 0, 0, TimeSpan.Zero)
+            : WriteTextureImage(decoded.Image, reference, output, path, cancellation);
+        return result with { PrepareDuration = decoded.Duration };
     }
 
     private static TextureEncodingResult WriteTextureImage(Image<Bgra32> image, AssetRef reference, string output,
@@ -226,7 +278,7 @@ internal static partial class Program
             }
             record = new ExportRecord(reference, Path.GetRelativePath(output, path), null);
         }
-        catch (Exception error) when (error is not OperationCanceledException)
+        catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
         {
             record = new ExportRecord(reference, null, error.Message);
         }

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import sqlite3
@@ -12,10 +11,12 @@ from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from endfield_scene_io import (SceneSourceCacheSlot, cached_scene_source_value,
                                configure_scene_manifest_cache, read_scene_manifest)
 from typing import Callable, Literal, Mapping, NotRequired, TypedDict, cast
 
+from extractor_core.digests import sha256_bytes, sha256_path
 from extractor_core.scene_identity import static_level_namespace, validate_scene_id
 from extractor_core.vfs import VfsFile
 from endfield_map_layer_contract import ENTITY_CATEGORY_VERSION, classify_entity, is_hlod_name
@@ -318,6 +319,69 @@ class SceneExportPlan(TypedDict):
     required_uv_streams: list[RequiredUvStreams]
 
 
+@dataclass(frozen=True)
+class _SelectionInstances:
+    by_source: Mapping[str, tuple[StaticSpatialRow, ...]]
+    hlod_origins: tuple[tuple[float, float], ...]
+    decals: tuple[tuple[int, str, bytes, str, float, float], ...]
+
+
+_INSTANCE_CACHE = SceneSourceCacheSlot("scene-selection-instances", _SelectionInstances, 1, 224 * 1024 * 1024)
+
+
+def _selection_instances(
+    database_path: Path, categories: frozenset[str] | None, decal_window: Bounds | None,
+    check_cancelled: Callable[[], None],
+) -> _SelectionInstances:
+    """Read static footprints once per selection, retaining off-tile origins for crossing meshes."""
+    window: tuple[float, ...] = (() if decal_window is None else (
+        decal_window["xmin"], decal_window["xmax"], decal_window["zmin"], decal_window["zmax"],
+    ))
+    qualifiers = (ENTITY_CATEGORY_VERSION, json.dumps(None if categories is None else sorted(categories)),
+                  json.dumps(window))
+
+    def read_rows() -> _SelectionInstances:
+        grouped: dict[str, list[StaticSpatialRow]] = defaultdict(list)
+        hlods: list[tuple[float, float]] = []
+        decals: list[tuple[int, str, bytes, str, float, float]] = []
+        names: dict[str, tuple[str, str, bool]] = {}
+        sources: dict[str, str] = {}
+        predicates: list[str] = ["matrix_type=18"] if categories is None or categories else []
+        if window:
+            predicates.append("(matrix_type=27 AND x>=? AND x<? AND z>=? AND z<?)")
+        if not predicates:
+            return _SelectionInstances(MappingProxyType({}), (), ())
+        query = ("SELECT entity_id,entity_base,matrix_type,matrix_col_major,source_path,group_index,entity_index,x,z "
+                 "FROM instances WHERE " + " OR ".join(predicates) + " ORDER BY entity_id")
+        with closing(sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True)) as database:
+            cursor = database.execute(query, window)
+            while batch := cursor.fetchmany(8192):
+                check_cancelled()
+                for entity_id, base, kind, matrix, source, group, index, x, z in batch:
+                    if not isinstance(base, str) or not base:
+                        continue
+                    if kind == 27:
+                        decals.append((entity_id, base, matrix, source, x, z))
+                        continue
+                    metadata = names.get(base)
+                    if metadata is None:
+                        metadata = base, classify_entity(base)[0], is_hlod_name(base)
+                        names[base] = metadata
+                    name, category, hlod = metadata
+                    if categories is not None and category not in categories:
+                        continue
+                    if hlod:
+                        hlods.append((x, z))
+                    else:
+                        path = sources.setdefault(source, source)
+                        grouped[path].append((entity_id, name, matrix, path, group, index, category))
+        frozen = MappingProxyType({source: tuple(rows) for source, rows in grouped.items()})
+        return _SelectionInstances(frozen, tuple(hlods), tuple(decals))
+
+    check_cancelled()
+    return cached_scene_source_value(_INSTANCE_CACHE, (database_path,), qualifiers, read_rows)
+
+
 def _cached_spatial_selection(
     instance_db: Path,
     cache_root: Path,
@@ -429,7 +493,7 @@ def _cached_spatial_selection(
                 selected_columns = {entity_id: all_columns[entity_id] for entity_id in selected_ids
                                     if entity_id in all_columns}
                 selected_sources.append(_CachedSpatialSource(
-                    source, selected_rows, chunk, hashlib.sha256(chunk).hexdigest(), selected_columns))
+                    source, selected_rows, chunk, sha256_bytes(chunk), selected_columns))
         return _CachedSpatialSelection(
             tuple(selected_sources), frozenset(visible_static_ids), frozenset(bottom_candidate_ids),
             frozenset(surface_candidate_ids), selected_static_count, footprint_extras, frozenset(excluded_level_ids),
@@ -639,10 +703,8 @@ def _merge_mesh_exports(
             continue
         if prior[1] == candidate[1]:
             continue
-        with prior[1].open("rb") as stream:
-            prior_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-        with candidate[1].open("rb") as stream:
-            candidate_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        prior_hash = sha256_path(prior[1])
+        candidate_hash = sha256_path(candidate[1])
         if prior_hash != candidate_hash:
             raise ValueError(f"Shared mesh AssetRef has conflicting OBJ content: reference={key}, "
                              f"first={prior[1]}, second={candidate[1]}")
@@ -718,11 +780,15 @@ def prepare_scene_export_plan(
     from extract_scene_renderer_materials import component_columns, decode_draws, decode_static_pairs
     from extract_scene_renderer_materials import serialized_draw_parameters
     from extractor_core.projected_decals import (
-        build_path_id_index, decode_decal, read_chunk, rect_decal_records, streaming_records,
+        build_path_id_index_cancellable, decode_decal, read_chunk, rect_decal_records, streaming_records,
     )
     from extractor_core.resources import load_group
     from extractor_core.instances import iter_entities
     from prepare_scene_geometry_repairs import obj_submesh_count
+
+    def poll_cancel() -> None:
+        if check_cancelled is not None:
+            check_cancelled()
 
     runtime_path = _file(runtime_config, "runtime config")
     runtime = _object(json.loads(runtime_path.read_text(encoding="utf-8-sig")), "runtime config")
@@ -809,6 +875,7 @@ def prepare_scene_export_plan(
     mesh_exports: dict[tuple[str, int], tuple[AssetRef, Path]] = {}
     mesh_containers: dict[str, set[tuple[str, int]]] = defaultdict(set)
     for manifest_path in manifest_paths:
+        poll_cancel()
         found_containers, found_exports, found_mesh_containers = _manifest_index(manifest_path)
         for name, refs in found_containers.items():
             containers[name].update(refs)
@@ -833,38 +900,20 @@ def prepare_scene_export_plan(
     effects_selected = layers.get("effects") is True and bool(groups & {"effects", "particle", "all"})
     include_decals = bool(groups & {"all", "terrain", "road", "unknown"}) and (
         layers.get("instances") is True or layers.get("terrain") is True or layers.get("roads") is True)
-    with closing(sqlite3.connect(instance_db.as_uri() + "?mode=ro", uri=True)) as database:
-        rows = database.execute(
-            "SELECT entity_id,entity_base,matrix_type,matrix_col_major,source_path,group_index,entity_index,x,z "
-            "FROM instances WHERE matrix_type=18 OR (x>=? AND x<? AND z>=? AND z<?)",
-            (bounds["xmin"], bounds["xmax"], bounds["zmin"], bounds["zmax"]),
-        ).fetchall()
-    selected_static: list[StaticSpatialRow] = []
-    selected_decals: list[tuple[int, str, bytes, str]] = []
-    categories_by_base: dict[str, str] = {}
-    excluded_hlod = 0
+    instances = _selection_instances(
+        instance_db, None if water_selected or effects_selected else allowed_categories,
+        selection if include_decals else None, poll_cancel,
+    )
+    by_source = instances.by_source
+    excluded_hlod = sum(1 for x, z in instances.hlod_origins
+                        if bounds["xmin"] <= x < bounds["xmax"] and bounds["zmin"] <= z < bounds["zmax"])
     excluded_hlod_mesh = 0
-    for entity_id, base, matrix_type, matrix_blob, source_path, group_index, entity_index, origin_x, origin_z in rows:
-        if not isinstance(base, str) or not base:
-            continue
-        category = categories_by_base.get(base)
-        if category is None:
-            category, _ = classify_entity(base)
-            categories_by_base[base] = category
-        if matrix_type == 18 and (category in allowed_categories or water_selected or effects_selected):
-            if is_hlod_name(base):
-                if bounds["xmin"] <= origin_x < bounds["xmax"] and bounds["zmin"] <= origin_z < bounds["zmax"]:
-                    excluded_hlod += 1
-            else:
-                selected_static.append((entity_id, base, matrix_blob, source_path, group_index, entity_index, category))
-        elif matrix_type == 27 and include_decals:
-            selected_decals.append((entity_id, base, matrix_blob, source_path))
+    selected_decals = [(entity_id, base, matrix, source) for entity_id, base, matrix, source, x, z in instances.decals
+                       if bounds["xmin"] <= x < bounds["xmax"] and bounds["zmin"] <= z < bounds["zmax"]]
     entries = ({entry.file_name: entry for entry in load_group(vfs, "C3442D43").iter_files()}
-               if selected_static or selected_decals or water_selected else {})
-    path_index = build_path_id_index(path_hash) if selected_static or selected_decals or water_selected else {}
-    by_source: dict[str, list[StaticSpatialRow]] = defaultdict(list)
-    for row in selected_static:
-        by_source[cast(str, row[3])].append(row)
+               if by_source or selected_decals or water_selected else {})
+    path_index = (build_path_id_index_cancellable(path_hash, poll_cancel)
+                  if by_source or selected_decals or water_selected else {})
     decoded_decals: list[dict[str, object]] = []
     by_decal_source: dict[str, list[tuple[object, ...]]] = defaultdict(list)
     for row in selected_decals:
@@ -896,17 +945,13 @@ def prepare_scene_export_plan(
     selected_direct_effects = 0
     from extractor_core.dynamic_renderers import read_dynamic_scene_renderers_for_bounds
 
-    def effect_cancelled() -> None:
-        if check_cancelled is not None:
-            check_cancelled()
-
     direct_inventory = (read_dynamic_scene_renderers_for_bounds(
-                            vfs, path_hash, map_id, tuple(bounds[name] for name in ("xmin", "xmax", "zmin", "zmax")), effect_cancelled)
+                            vfs, path_hash, map_id, tuple(bounds[name] for name in ("xmin", "xmax", "zmin", "zmax")), poll_cancel)
                         if effects_selected or allowed_categories else None)
     if effects_selected:
         from extractor_core.effects import read_dynamic_scene_effects_for_scene
 
-        inventory = read_dynamic_scene_effects_for_scene(vfs, path_hash, map_id, effect_cancelled)
+        inventory = read_dynamic_scene_effects_for_scene(vfs, path_hash, map_id, poll_cancel)
         effect_plan = build_effect_plan(inventory, bounds, tuple(manifest_paths), materials, textures)
         effect_instances.extend(effect_plan.rows)
         pending.extend(cast(list[Pending], list(effect_plan.pending)))
@@ -1068,7 +1113,7 @@ def prepare_scene_export_plan(
             water_transport_field["water_transport_lighting"] = serialize_water_transport_lighting(water_lighting)
     spatial_selection = _cached_spatial_selection(
         instance_db, cache_root, vfs, entries,
-        {source: tuple(rows) for source, rows in by_source.items()},
+        by_source,
         frozenset(by_decal_source), bounds, selection, groups, layers,
         allowed_categories, water_selected, effects_selected, include_decals,
         water_geometry_rows, read_chunk, component_columns,
@@ -1309,7 +1354,7 @@ def prepare_scene_export_plan(
             if partner not in entries:
                 raise FileNotFoundError(f"Projected decal StreamingChunkData is missing: {partner}")
             stream = read_chunk(vfs, entries[partner])
-            source_hashes[partner] = hashlib.sha256(stream).hexdigest()
+            source_hashes[partner] = sha256_bytes(stream)
             rects, records = rect_decal_records(chunk), streaming_records(stream)
             for entity_id, base, expected_matrix, _ in sorted(by_decal_source[source], key=lambda row: row[0]):
                 if check_cancelled is not None:
@@ -1356,9 +1401,9 @@ def prepare_scene_export_plan(
         from endfield_scene_prefab_selection_cache import select_cached_prefab_geometry_inventory
         from endfield_scene_resources import describe_file, ensure_prefab_bounds_manifests
 
-        all_models = read_dynamic_scene_models(vfs, path_hash, map_id, effect_cancelled)
+        all_models = read_dynamic_scene_models(vfs, path_hash, map_id, poll_cancel)
         bounds_manifests = ensure_prefab_bounds_manifests(runtime_path,
-            frozenset(record.prefab_path.replace("\\", "/").casefold() for record in all_models.records), effect_cancelled)
+            frozenset(record.prefab_path.replace("\\", "/").casefold() for record in all_models.records), poll_cancel)
         model_selection = select_cached_prefab_geometry_inventory(all_models, bounds_manifests,
             tuple(bounds[name] for name in ("xmin", "xmax", "zmin", "zmax")),
             tuple(selection[name] for name in ("xmin", "xmax", "zmin", "zmax")), cache_root)
@@ -1453,7 +1498,7 @@ def prepare_scene_export_plan(
         result["prefab_bounds_audit"] = str(prefab_bounds_audit)
     result["material_catalog"] = build_material_catalog_handoff(result, materials, textures, material_sources)
     decal_payload = {"format": "EndfieldProjectedDecals/1", "instances_db": str(instance_db),
-                     "path_hash_sha256": hashlib.sha256(path_hash.read_bytes()).hexdigest(),
+                     "path_hash_sha256": sha256_path(path_hash),
                      "bounds": [bounds[name] for name in ("xmin", "xmax", "zmin", "zmax")],
                      "source_sha256": source_hashes, "records": decal_rows}
     material_payload = {"format": "EndfieldProjectedDecalMaterials/1", "Materials": decal_material_rows}

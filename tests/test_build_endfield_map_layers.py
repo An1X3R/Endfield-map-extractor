@@ -11,8 +11,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from audit_endfield_map_layers import audit
-from build_endfield_map_layers import BuildConfig, build_all
+from audit_endfield_map_layers import audit, audit_written_layers
+from build_endfield_map_layers import BuildConfig, build_all, build_with_instance_receipts
 
 
 FIXED_TIME = "2026-07-31T23:59:00+00:00"
@@ -388,7 +388,8 @@ class BuilderEndToEndTests(unittest.TestCase):
                 {"ENDFIELD_EXPORT_ROOT": str(export_root), "ENDFIELD_GAME_ROOT": str(game_root)},
                 clear=False,
             ):
-                first = build_all(BuildConfig(**{**base.__dict__, "output_root": export_root / "build-a"}))
+                first, receipts = build_with_instance_receipts(
+                    BuildConfig(**{**base.__dict__, "output_root": export_root / "build-a"}))
                 second = build_all(BuildConfig(**{**base.__dict__, "output_root": export_root / "build-b"}))
             self.assertEqual(first["validationStatus"], "passed")
             self.assertEqual(first["datasetFingerprint"], second["datasetFingerprint"])
@@ -463,6 +464,11 @@ class BuilderEndToEndTests(unittest.TestCase):
 
             audit_report = audit(export_root / "build-a", verify_source_hashes=True)
             self.assertEqual(audit_report["status"], "passed")
+            self.assertEqual(set(receipts), {"map01", "map02"})
+            written = audit_written_layers(export_root / "build-a", receipts)
+            self.assertEqual(written["status"], audit_report["status"])
+            with self.assertRaisesRegex(ValueError, "Instance index changed"):
+                audit_written_layers(export_root / "build-a", {**receipts, "map01": "0" * 64})
 
 
 if __name__ == "__main__":
