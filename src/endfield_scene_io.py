@@ -171,6 +171,9 @@ if os.name == "nt":
                     ("LastWriteTime", ctypes.c_longlong), ("ChangeTime", ctypes.c_longlong),
                     ("FileAttributes", wintypes.DWORD))
 
+    class _FileIdInfo(ctypes.Structure):
+        _fields_ = (("VolumeSerialNumber", ctypes.c_ulonglong), ("FileId", ctypes.c_ubyte * 16))
+
 
 class SceneIoSession:
     """Own file-system snapshots and release them when the export scope exits."""
@@ -663,11 +666,23 @@ def _windows_file_stamp(path: Path, value: os.stat_result) -> _FileStamp:
                 error = ctypes.WinError(error_code)
                 error.filename = str(path)
                 raise error
+        # Host Python and Blender can expose different widths for st_dev.
+        device: int
+        inode: int
         if sequence is None:
             # Keep the write-exclusion handle open throughout the exact content read.
             with path.open("rb") as source:
                 fingerprint = sha256_stream(source)
-        return _FileStamp(value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns,
+            device, inode = value.st_dev & 0xFFFFFFFF, value.st_ino
+        else:
+            identity = _FileIdInfo()
+            if not get_info(handle, 18, ctypes.byref(identity), ctypes.sizeof(identity)):  # FileIdInfo
+                error = ctypes.WinError(ctypes.get_last_error())
+                error.filename = str(path)
+                raise error
+            device = int(identity.VolumeSerialNumber)
+            inode = int.from_bytes(identity.FileId, "little")
+        return _FileStamp(device, inode, value.st_size, value.st_mtime_ns,
                           int(info.ChangeTime), sequence, fingerprint)
     finally:
         if not close_handle(handle):

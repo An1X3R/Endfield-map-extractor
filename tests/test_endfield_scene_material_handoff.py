@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
+from tests import REPO_ROOT
 from endfield_scene_io import SceneInputChangedError, scene_io_session
 from endfield_scene_material_contract import MaterialRecord, load_catalog
 from endfield_scene_material_handoff import (
@@ -63,6 +65,32 @@ def _fixture(root: Path) -> tuple[Path, dict[str, object]]:
 
 
 class SelectedMaterialHandoffTests(unittest.TestCase):
+    def test_blender_accepts_the_host_catalog_source_stamps(self) -> None:
+        executable: str | None = os.environ.get("ENDFIELD_TEST_BLENDER")
+        if not executable:
+            self.skipTest("Set ENDFIELD_TEST_BLENDER to check source stamps across Python runtimes")
+        with tempfile.TemporaryDirectory() as directory:
+            root: Path = Path(directory)
+            manifest, plan = _fixture(root)
+            materials, textures = load_catalog((manifest,))
+            sources = capture_material_catalog_sources((manifest,))
+            payload = build_material_catalog_handoff(plan, materials, textures, sources)
+            handoff: Path = root / "plan.json"
+            handoff.write_text(json.dumps({**plan, "material_catalog": payload}), encoding="utf-8")
+            script: str = (
+                "import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[-2]); "
+                "from endfield_scene_material_handoff import load_plan_material_catalog; "
+                "load_plan_material_catalog(json.loads(Path(sys.argv[-1]).read_bytes())); "
+                "print('CATALOG_ACCEPTED')"
+            )
+            result: subprocess.CompletedProcess[str] = subprocess.run(
+                [executable, "--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1",
+                 "--python-expr", script, "--", str(REPO_ROOT / "src"), str(handoff)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("CATALOG_ACCEPTED", result.stdout)
+
     def test_ordered_submesh_passes_retain_the_complete_selected_material_closure(self) -> None:
         with tempfile.TemporaryDirectory() as directory, scene_io_session():
             manifest, plan = _fixture(Path(directory))
