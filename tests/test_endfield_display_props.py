@@ -28,6 +28,21 @@ def configuration() -> dict[str, object]:
 
 
 class DisplayPropTests(unittest.TestCase):
+    def test_empty_identity_only_accepts_an_empty_decoration_list(self) -> None:
+        for populated in (False, True):
+            document = configuration()
+            document['data'] = {'_keys':['', 'chr_future'], '_values':[{'rid':16}, {'rid':17}]}
+            references = document['references']
+            assert isinstance(references, dict)
+            items: list[dict[str, str]] = [{'prefabPath':'orphan', 'mountPoint':''}] if populated else []
+            references['RefIds'].append({'rid':16, 'type':references['RefIds'][0]['type'],
+                'data':{'charId':'', 'exactTypeTreeDecoded':True, 'decoItemConfig':{'decoItemData':items}}})
+            if populated:
+                with self.assertRaisesRegex(DisplayPropError, 'without a character'):
+                    display_prop_bindings(document, (), {})
+            else:
+                self.assertEqual(display_prop_bindings(document, (), {}), display_prop_bindings(configuration(), (), {}))
+
     def test_discovery_scans_nested_prefabs_without_a_roster(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             database = Path(temporary)/'resources.sqlite'

@@ -135,7 +135,7 @@ def display_prop_bindings(document: object, paths: Sequence[str],
     data = _object(root.get('data'), 'data')
     keys = data.get('_keys')
     values = _rows(data.get('_values'), 'data._values')
-    if (not isinstance(keys, list) or any(not isinstance(key, str) or not key for key in keys)
+    if (not isinstance(keys, list) or any(not isinstance(key, str) for key in keys)
             or len(keys) != len(values) or len(set(keys)) != len(keys)):
         raise DisplayPropError('Display configuration dictionary keys are missing or ambiguous')
     references = _rows(_object(root.get('references'), 'references').get('RefIds'), 'references.RefIds')
@@ -145,7 +145,7 @@ def display_prop_bindings(document: object, paths: Sequence[str],
     result: list[DisplayPropBinding] = []
     for character_id, value in zip(keys, values, strict=True):
         rid = _integer(value.get('rid'), 'value.rid')
-        if rid == -2:
+        if rid == -2 and character_id:
             continue
         if rid not in by_id:
             raise DisplayPropError(f'Display configuration reference is absent: character={character_id}, rid={rid}')
@@ -156,7 +156,10 @@ def display_prop_bindings(document: object, paths: Sequence[str],
         if payload.get('exactTypeTreeDecoded') is not True or payload.get('charId') != character_id:
             raise DisplayPropError(f'Display configuration lacks exact identity/type-tree evidence: character={character_id}')
         config = _object(payload.get('decoItemConfig'), 'decoItemConfig')
-        for index, item in enumerate(_rows(config.get('decoItemData'), 'decoItemData')):
+        items = _rows(config.get('decoItemData'), 'decoItemData')
+        if not character_id and items:
+            raise DisplayPropError(f'Display configuration has decorations without a character: rid={rid}')
+        for index, item in enumerate(items):
             prefab = _text(item.get('prefabPath'), 'prefabPath')
             field: Literal['mountPoint', 'boneName'] = 'mountPoint' if 'mountPoint' in item else 'boneName'
             mount = _text(item.get(field), field)
