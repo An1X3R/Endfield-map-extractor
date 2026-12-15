@@ -72,11 +72,13 @@ def validate_vfs_root(vfs_root: Path) -> Path:
 
 def load_group(vfs_root: Path, group_hash: str) -> vfs.VfsGroup:
     group_dir = validate_vfs_root(vfs_root) / group_hash
-    catalog, *chunks = vfs_group_sources(vfs_root, group_hash)
-    if not catalog.is_file() or not chunks:
-        raise BootstrapExtractionError(
-            f"Required VFS group {group_hash} is incomplete under {group_dir}. Verify the selected game build."
-        )
+    incomplete: str = f"Required VFS group {group_hash} is incomplete under {group_dir}. Verify the selected game build."
+    try:
+        catalog, *chunks = vfs_group_sources(vfs_root, group_hash)
+    except FileNotFoundError as error:
+        raise BootstrapExtractionError(f"{incomplete} {error}") from error
+    if not chunks:
+        raise BootstrapExtractionError(incomplete)
     key = bytes.fromhex(vfs.DEFAULT_VFS_KEY_HEX)
     return vfs.parse_blc(
         vfs.decrypt_blc(catalog.read_bytes(), key),
