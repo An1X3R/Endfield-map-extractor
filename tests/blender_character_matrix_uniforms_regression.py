@@ -173,18 +173,22 @@ def _native_scalars(objects: Sequence[bpy.types.Object]) -> tuple[float, ...]:
     for obj in _receivers(objects):
         matrix = obj.material_slots[0].material.node_tree.nodes['Matrix Column']
         evaluated = obj.evaluated_get(graph)
-        for socket in matrix.inputs:
+        names: set[str] = set()
+        for row, socket in enumerate(matrix.inputs):
             component = socket.links[0].from_node
             if (component.bl_idname != 'ShaderNodeSeparateXYZ'
-                    or socket.links[0].from_socket != component.outputs['X']
+                    or socket.links[0].from_socket != component.outputs[row]
                     or len(component.inputs[0].links) != 1):
-                raise AssertionError(f'Matrix input lost exact X extraction: {obj.name}/{socket.name}')
+                raise AssertionError(f'Matrix input lost its exact channel: {obj.name}/{socket.name}')
             node = component.inputs[0].links[0].from_node
             if INPUT_MARKER not in node or node.attribute_type != 'OBJECT':
                 raise AssertionError(f'Matrix input lost its native receipt: {obj.name}/{socket.name}')
             if component.inputs[0].links[0].from_socket != node.outputs['Vector']:
                 raise AssertionError(f'Matrix input uses an averaged scalar: {obj.name}/{socket.name}')
-            values.append(float(evaluated[node.attribute_name]))
+            names.add(node.attribute_name)
+            values.append(float(evaluated[node.attribute_name][row]))
+        if len(names) != 1:
+            raise AssertionError(f'A matrix column must use one object attribute: {obj.name}/{names}')
     return tuple(values)
 
 

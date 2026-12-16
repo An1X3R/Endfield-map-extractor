@@ -43,7 +43,7 @@ def make_native_fur_wet(
         ("Shadow Color", "NodeSocketColor", (0.25, 0.25, 0.25, 1.0), "Explicit pre-wet Fur shadow RGB and alpha."),
         ("Roughness", "NodeSocketFloat", 0.5, "Explicit pre-wet Fur roughness."),
         ("Metallic", "NodeSocketFloat", 0.0, "Explicit MetallicGlossMap.R equivalent."),
-        ("Fur TT", "NodeSocketFloat", 0.0, "Explicit source _FurTTIntensity; diagnostic output only, no host consumer is claimed."),
+        ("Fur TT", "NodeSocketFloat", 0.0, "Explicit source _FurTTIntensity."),
         ("Artist Wetness", "NodeSocketFloat", 0.0, "Manual wet film weighted by the user override."),
     )
     for name, socket_type, default_value, description in input_sockets:
@@ -52,9 +52,10 @@ def make_native_fur_wet(
         ("Albedo", "NodeSocketColor", "Pre-snow wet-adjusted Fur base color."),
         ("Shadow Color", "NodeSocketColor", "Pre-snow wet-adjusted Fur shadow color."),
         ("Roughness", "NodeSocketFloat", "Pre-snow wet-adjusted Fur roughness."),
-        ("Fur TT", "NodeSocketFloat", "Pre-snow wet-adjusted source FurTT; diagnostic output, not attached to a host lobe."),
+        ("Fur TT", "NodeSocketFloat", "Pre-snow wet-adjusted source FurTT for the source shell transmission ramp."),
         ("Enabled", "NodeSocketFloat", "Binary source wet-branch gate after saturate and material disable."),
         ("Wet Weight", "NodeSocketFloat", "Source wetWeight before the material branch gate."),
+        ("AO Lift", "NodeSocketFloat", "Wet Fur layer occlusion interpolation weight."),
     )
     for name, socket_type, description in output_sockets:
         socket = tree.interface.new_socket(name=name, in_out="OUTPUT", socket_type=socket_type)
@@ -134,6 +135,10 @@ def make_native_fur_wet(
     wet_roughness = math_output("MAXIMUM", roughness_candidate, roughness_floor, "max(roughness candidate, min(0.2, roughness))", _EQUATION_SECTION)
 
     fur_tt_amount = math_output("MAXIMUM", rain, adjusted_wet, "max(rain, adjustedByte2)", _EQUATION_SECTION)
+    rain_scale: bpy.types.NodeSocket = math_output("SUBTRACT", 1., disable_rain, "Rain response", _EQUATION_SECTION)
+    ao_scale: bpy.types.NodeSocket = math_output("MULTIPLY", rain_scale, 2., "Fur AO response", _EQUATION_SECTION)
+    ao_lift: bpy.types.NodeSocket = math_output("MULTIPLY", ao_scale, fur_tt_amount, "Wet Fur AO lift", _EQUATION_SECTION)
+    ao_lift.node.use_clamp = True
     fur_tt_scaled = math_output("MULTIPLY", fur_tt_amount, 1.2, "1.2 * max(rain, adjustedByte2)", _EQUATION_SECTION)
     fur_tt_nonnegative = math_output("MAXIMUM", fur_tt_scaled, 0.0, "FurTT fade lower clamp", _EQUATION_SECTION)
     fur_tt_fade = math_output("MINIMUM", fur_tt_nonnegative, 1.0, "FurTT fade saturation", _EQUATION_SECTION)
@@ -156,6 +161,7 @@ def make_native_fur_wet(
         ("Fur TT", fur_tt_output),
         ("Enabled", enabled),
         ("Wet Weight", wet_weight),
+        ("AO Lift", ao_lift),
     )
     for name, socket in outputs:
         tree.links.new(socket, group_output.inputs[name])

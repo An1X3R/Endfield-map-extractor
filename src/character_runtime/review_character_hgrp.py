@@ -77,18 +77,36 @@ def set_light(light: bpy.types.Object, direction: tuple[float,float,float], colo
     if (expected-actual).length>2e-6:raise AssertionError('Shared light direction did not follow the Blender Sun')
     return {'direction':list(actual),'color':list(color),'energy':energy}
 
-def bind_hair_frame(tree: bpy.types.ShaderNodeTree, rig: bpy.types.Object, shader_frame: HairShaderFrame) -> dict[str,object]:
-    axes=(shader_frame.source_x_in_blender_world,shader_frame.source_y_in_blender_world,shader_frame.source_z_in_blender_world)
-    matrix=Matrix(tuple(tuple(axes[column][row] for column in range(3)) for row in range(3))).to_4x4()
-    anchor=bpy.data.objects.new('EF Editable Hair Shader Frame',None);anchor.empty_display_type='ARROWS';anchor.empty_display_size=.25
-    bpy.context.scene.collection.objects.link(anchor);anchor.parent=rig;bpy.context.view_layer.update();anchor.matrix_world=matrix
-    anchor['scope']='Editable proxy for native skin-buffer header frame; follows armature object, not asserted as captured native matrix'
+def hair_frame_anchor(rig: bpy.types.Object, shader_frame: HairShaderFrame) -> bpy.types.Object:
+    """Share the same source basis across every pass on this rig."""
+    axes: tuple[tuple[float, float, float], ...] = (
+        shader_frame.source_x_in_blender_world, shader_frame.source_y_in_blender_world,
+        shader_frame.source_z_in_blender_world)
+    matrix: Matrix = Matrix(axes).transposed().to_4x4()
+    anchor: bpy.types.Object = bpy.data.objects.new('EF Editable Hair Shader Frame', None)
+    anchor.empty_display_type = 'ARROWS'
+    anchor.empty_display_size = .25
+    bpy.context.scene.collection.objects.link(anchor)
+    anchor.parent = rig
+    bpy.context.view_layer.update()
+    anchor.matrix_world = matrix
+    anchor['scope'] = 'Editable shared proxy for the source hair frame in armature space'
+    return anchor
+
+
+def bind_hair_frame(tree: bpy.types.ShaderNodeTree, anchor: bpy.types.Object, shader_frame: HairShaderFrame) -> dict[str, object]:
     for column,axis in enumerate('XYZ'):
         nodes=tuple(item for item in tree.nodes if item.label=='HGRP explicit shader-frame axis '+axis)
         if len(nodes)!=1:raise ValueError(f'Hair shader-frame axis missing or ambiguous: {axis}')
         for row in range(3):
-            driver=nodes[0].inputs[row].driver_add('default_value').driver;driver.type='SCRIPTED';driver.expression='component'
-            variable=driver.variables.new();variable.name='component';variable.type='SINGLE_PROP';variable.targets[0].id=anchor;variable.targets[0].data_path=f'matrix_world[{column}][{row}]'
+            driver: bpy.types.Driver = nodes[0].inputs[row].driver_add('default_value').driver
+            driver.type = 'SCRIPTED'
+            driver.expression = 'basis_component'
+            variable: bpy.types.DriverVariable = driver.variables.new()
+            variable.name = 'basis_component'
+            variable.type = 'SINGLE_PROP'
+            variable.targets[0].id = anchor
+            variable.targets[0].data_path = f'matrix_world[{column}][{row}]'
         normalize=tree.nodes.new('ShaderNodeVectorMath');normalize.operation='NORMALIZE';normalize.label='Normalize live hair shader-frame '+axis
         normalize['endfield_layout_section']='HGRP Hair Shader Frame'
         for link in tuple(nodes[0].outputs[0].links):tree.links.new(normalize.outputs[0],link.to_socket)
@@ -96,7 +114,7 @@ def bind_hair_frame(tree: bpy.types.ShaderNodeTree, rig: bpy.types.Object, shade
     bpy.context.scene.frame_set(bpy.context.scene.frame_current);bpy.context.view_layer.update()
     errors=[abs(next(item for item in tree.nodes if item.label=='HGRP explicit shader-frame axis '+axis).inputs[row].default_value-anchor.matrix_world[row][column]) for column,axis in enumerate('XYZ') for row in range(3)]
     if max(errors)>1e-5:raise AssertionError('Live hair shader-frame drivers failed')
-    return {'anchor':anchor.name,'parent':rig.name,'driver_error':max(errors),'frame_status':shader_frame.frame_status}
+    return {'anchor':anchor.name,'parent':anchor.parent.name,'driver_error':max(errors),'frame_status':shader_frame.frame_status}
 
 def main(args: argparse.Namespace) -> None:
     if args.output.exists():raise FileExistsError(args.output)
@@ -113,12 +131,13 @@ def main(args: argparse.Namespace) -> None:
     if not hairs:raise ValueError('No visible source Hair material groups')
     axis_bridge=HairShaderFrame(tuple(args.source_x),tuple(args.source_y),tuple(args.source_z),tuple(args.source_world_y),args.frame_status)
     hair_receipt=[]
+    hair_anchor: bpy.types.Object = hair_frame_anchor(rig, axis_bridge)
     for hair in hairs:
         attach_diffuse(hair,shared,bpy.data.node_groups['EF HGRP Local Diffuse - Verified Equations'])
         _,native_hair=exact_source_record(hair)
         line_binding=line_map_binding_from_material(native_hair);bind_source_line_map(hair,line_binding)
         receipt=asdict(apply_hair_specular_branch(hair,lighting,source_parameters(hair,axis_bridge,line_binding)))
-        receipt['live_frame']=bind_hair_frame(hair,rig,axis_bridge);hair_receipt.append(receipt)
+        receipt['live_frame']=bind_hair_frame(hair,hair_anchor,axis_bridge);hair_receipt.append(receipt)
         layout_shader_node_tree(hair)
     eye_groups=source_eye_groups();eye_objects=eye_renderer_objects(eye_groups)
     signs=add_tangent_sign_attribute(eye_objects)

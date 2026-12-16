@@ -12,7 +12,7 @@ import json
 import bpy
 
 from blender_scene_materials import layout_shader_node_tree
-from character_node_graph import node
+from character_node_graph import INVERSE_VIEW_Z, node
 from character_weather_nodes import combine_vector, vector_math
 from character_skin_volume import Vector4, build_body_skin_volume, build_face_skin_volume
 from patch_character_hgrp import by_label, source_keywords
@@ -151,7 +151,7 @@ def attach_skin_volume(tree: bpy.types.ShaderNodeTree, cp8: Vector4, cp9: Vector
         radial = _body_radial(tree, geometry.outputs["Position"])
     for name, value in (
         ("Source Surface Normal", normal), ("View Direction", geometry.outputs["Incoming"]),
-        ("Camera Forward", _camera_axis(tree, (0.0, 0.0, 1.0), "Skin volume live preview camera forward")),
+        ("Camera Forward", _camera_axis(tree, INVERSE_VIEW_Z, "Skin volume live preview camera forward")),
         ("Camera Inverse View X", _camera_axis(tree, (1.0, 0.0, 0.0), "Skin volume live preview inverse-view X")),
         ("Camera Inverse View Y", _camera_axis(tree, (0.0, 1.0, 0.0), "Skin volume live preview inverse-view Y")),
         ("Radial Flat Direction", radial), ("Diffuse Color", diffuse_color),

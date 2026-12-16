@@ -91,11 +91,9 @@ def verify_weather_controls(
                     'Source Preview Enable': 0.0, 'Source Preview Water Height': 0.0,
                     **{'Source Effect ' + axis: value for axis, value in zip('XYZW', channels)},
                     **{'User Effect ' + axis: 0.0 for axis in 'XYZW'}}
+    from character_weather_panel import weather_socket
     for label, value in expected.items():
-        controls_found = tuple(node for node in controls.nodes if node.type == 'VALUE' and node.label == label)
-        if len(controls_found) != 1 or not math.isclose(
-            float(controls_found[0].outputs[0].default_value), value, rel_tol=0.0, abs_tol=1e-7,
-        ):
+        if not math.isclose(float(weather_socket(controls, label).default_value), value, rel_tol=0.0, abs_tol=1e-7):
             raise AssertionError(f'Saved Standard weather control differs: {controls.name}/{label}; expected={value}')
 
 

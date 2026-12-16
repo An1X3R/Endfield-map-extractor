@@ -5,6 +5,9 @@ from typing import TypedDict
 
 import bpy
 
+from character_live_shadow_nodes import CASTER_TARGET, PROXY_GEOMETRY
+from character_shadow_alpha_nodes import ALPHA_MODIFIER
+
 
 FORMAT = 'EndfieldViewportPreview/1'
 PROPERTY = '完整预览'
@@ -34,10 +37,14 @@ def _preview_modifiers() -> tuple[tuple[bpy.types.Object, bpy.types.Modifier], .
             tree = modifier.node_group
             receiver = (modifier.name == 'EF Live HGRP Shadow Fields'
                         and tree.get('shadow_attributes') == 'ef_hgrp_shadow_r,ef_hgrp_shadow_g')
-            caster = (modifier.name == 'EF Source Caster Alpha'
+            caster = (modifier.name == ALPHA_MODIFIER
                       and 'hgrp_caster_source_identity' in obj
                       and tree.get('alpha_mode') in ('clip', 'dither'))
-            if receiver or caster:
+            # A rig driver here would invalidate UV-only coverage on every pose change.
+            # The posed caster already gates its consumption in the viewport.
+            shared = (modifier.name in (CASTER_TARGET, PROXY_GEOMETRY)
+                      and tree.get('shadow_stage') == modifier.name)
+            if receiver or caster or shared:
                 targets.append((obj, modifier))
     return tuple(sorted(targets, key=lambda pair: (pair[0].name, pair[1].name)))
 

@@ -15,7 +15,8 @@ from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from character_hgrp_diffuse import build_hgrp_diffuse
-from character_node_graph import node, math_node, color_mix
+from character_fur_transmission import fur_occlusion
+from character_node_graph import INVERSE_VIEW_Z, node, math_node, color_mix
 from character_npr_nodes import shadow_color, sample_image
 from rebuild_character_materials import render_view
 
@@ -76,6 +77,7 @@ def attach_diffuse(tree: bpy.types.ShaderNodeTree, state: bpy.types.ShaderNodeTr
     for socket in shared.outputs:
         if socket.name in native.inputs:
             tree.links.new(socket, native.inputs[socket.name])
+    fur: bool = shader == 'HGRP/CharacterNPR' and 'source_fur_transmission' in tree
     if bsdf.inputs['Normal'].is_linked:
         normalized = node(tree, 'ShaderNodeVectorMath', 'Normalize final weather surface normal', section)
         normalized.operation = 'NORMALIZE'
@@ -84,6 +86,11 @@ def attach_diffuse(tree: bpy.types.ShaderNodeTree, state: bpy.types.ShaderNodeTr
     else:
         normal = by_label(tree, 'Normalize evaluated surface normal').outputs[0]
     hemisphere = normal
+    if fur:
+        # Snow affects the view ramp. GGX and the hemisphere use the dry bump normal.
+        normal = by_label(tree, 'Normalize evaluated surface normal').outputs[0]
+        if not bsdf.inputs['Normal'].is_linked:
+            hemisphere = by_label(tree, 'World surface normal').outputs['Normal']
     if shader == 'HGRP/CharacterNPR_Skin':
         components = node(tree, 'ShaderNodeSeparateXYZ', 'Skin world normal components', section)
         tree.links.new(normal, components.inputs[0])
@@ -127,9 +134,11 @@ def attach_diffuse(tree: bpy.types.ShaderNodeTree, state: bpy.types.ShaderNodeTr
     else:
         packed = [item for item in tree.nodes if item.label == 'R metallic / G specular / B AO / A smoothness']
         occlusion = packed[0].outputs['Blue'] if packed else 1.0
+        if fur:
+            occlusion = fur_occlusion(tree, occlusion)
         camera = node(tree, 'ShaderNodeVectorTransform', 'Preview camera facing direction', section)
         camera.vector_type = 'VECTOR'; camera.convert_from = 'CAMERA'; camera.convert_to = 'WORLD'
-        camera.inputs[0].default_value = (0, 0, 1)
+        camera.inputs[0].default_value = INVERSE_VIEW_Z
         dot = node(tree, 'ShaderNodeVectorMath', 'Preview normal dot camera facing', section); dot.operation = 'DOT_PRODUCT'
         tree.links.new(normal, dot.inputs[0]); tree.links.new(camera.outputs[0], dot.inputs[1])
         if floats['_UseDiffRampMap'] == 1.0:

@@ -13,6 +13,7 @@ from attach_character_weather_surface import (
     WeatherProjection, WeatherSurfacePorts, SurfacePort, linked_source,
     outgoing, create_weather_instance, connect_weather_consumers,
 )
+from character_fur_transmission import FUR_LIGHTING
 from character_node_graph import node
 from character_standard_snow_profile import _object, _string
 from character_wetfilm_profile import (
@@ -104,6 +105,8 @@ def _normal_ports(tree: bpy.types.ShaderNodeTree, surface: bpy.types.Node) -> Su
     if tree.get('source_shader') == 'HGRP/CharacterNPR_Hair':
         targets.append(by_label(tree, 'Normalize final weather surface normal').inputs[0])
         targets.extend(item.inputs['Normal'] for item in tree.nodes if item.type == 'GROUP' and item.label.startswith('Compiled additional Hair mode0 '))
+    elif tree.get(FUR_LIGHTING):
+        targets.extend(item.inputs['Normal'] for item in tree.nodes if item.type == 'GROUP' and item.label.startswith('Compiled Standard mode0 '))
     return SurfacePort(normal, tuple(targets))
 
 
@@ -126,8 +129,42 @@ def read_hair_snow_ports(tree: bpy.types.ShaderNodeTree) -> WeatherSurfacePorts:
         SurfacePort(metallic.outputs[0], ()), _normal_ports(tree, surface))
 
 
+def _unmasked_fur(tree: bpy.types.ShaderNodeTree) -> bool:
+    """Scalar ForwardLit Fur omits the packed AO multiplier on snow coverage."""
+    return bool(tree.get(FUR_LIGHTING)) and json.loads(tree['source_floats'])['_UseMetallicGlossMap'] == 0.
+
+
+def _bind_snow_mask(tree: bpy.types.ShaderNodeTree, instance: bpy.types.Node) -> None:
+    mask: bpy.types.NodeSocket = instance.inputs['Metallic Gloss B']
+    if _unmasked_fur(tree):
+        mask.default_value = 1.
+        return
+    packed, = (item for item in tree.nodes if item.type == 'TEX_IMAGE' and item.get('source_slot') == '_MetallicGlossMap')
+    label: str = 'R metallic / G specular / B AO / A smoothness'
+    if tree['source_shader'] == 'HGRP/CharacterNPR' and json.loads(tree['source_floats'])['_UseMetallicGlossMap'] == 0.:
+        # Keep the authored mask on separate dye and special-effect paths.
+        channels: bpy.types.Node = node(tree, 'ShaderNodeSeparateColor', label, 'Fur Snow Surface')
+        tree.links.new(packed.outputs['Color'], channels.inputs[0])
+    else:
+        channels = by_label(tree, label)
+    tree.links.new(channels.outputs['Blue'], mask)
+
+
 def read_fur_snow_ports(tree: bpy.types.ShaderNodeTree) -> WeatherSurfacePorts:
-    """Bind the retained Fur host lighting without substituting Standard HGRP."""
+    """Rebind wet surface channels while keeping the original specular and hemisphere normal."""
+    if tree.get(FUR_LIGHTING):
+        surface: bpy.types.Node = _surface(tree)
+        albedo: bpy.types.NodeSocket = linked_source(surface.inputs['Base Color'])
+        shadow: bpy.types.NodeSocket = linked_source(by_label(tree, 'Scaled source shadow albedo').inputs['Color1'])
+        roughness: bpy.types.NodeSocket = linked_source(surface.inputs['Roughness'])
+        metallic: bpy.types.NodeSocket = linked_source(surface.inputs['Metallic'])
+        targets: tuple[bpy.types.NodeSocket, ...] = tuple(
+            target for target in outgoing(albedo) if target.node == surface or target.node.label in (
+                'Source diffuse albedo coefficient', 'Approx shadow-to-lit blend driven by source ramp alpha',
+                'Compiled Standard ordinary main-light contribution'))
+        return WeatherSurfacePorts(SurfacePort(albedo, targets), SurfacePort(shadow, outgoing(shadow)),
+            SurfacePort(roughness, outgoing(roughness)), SurfacePort(metallic, outgoing(metallic)),
+            _normal_ports(tree, surface))
     if tree.get('hgrp_scope'):
         raise ValueError('Fur snow host branch differs from the audited retained lighting: ' + tree.name)
     surface = _surface(tree)
@@ -213,17 +250,7 @@ def attach_profile_hair_fur_snow(profile_path: Path, controls: bpy.types.ShaderN
         instance, state = create_weather_instance(tree, kernels[source.family], controls, profile.projection, ports,
             'Compiled Hair snow before live lighting' if hair else 'Compiled Fur snow before retained host lighting')
         tree.links.new(state.outputs['Native Snow Intensity'], instance.inputs['Snow Intensity'])
-        packed = tuple(item for item in tree.nodes if item.type == 'TEX_IMAGE' and item.get('source_slot') == '_MetallicGlossMap')
-        if len(packed) != 1 or 'Metallic Gloss B' not in instance.inputs:
-            raise ValueError('Mapped Hair/Fur snow requires the exact source MetallicGlossMap B kernel: ' + tree.name)
-        channel_label = 'R metallic / G specular / B AO / A smoothness'
-        if not hair and json.loads(tree['source_floats'])['_UseMetallicGlossMap'] == 0.0:
-            # Sample the retained mask for snow without enabling packed metallic or AO on dry fur.
-            channels = node(tree, 'ShaderNodeSeparateColor', channel_label, 'Fur Snow Surface')
-            tree.links.new(packed[0].outputs['Color'], channels.inputs[0])
-        else:
-            channels = by_label(tree, channel_label)
-        tree.links.new(channels.outputs['Blue'], instance.inputs['Metallic Gloss B'])
+        _bind_snow_mask(tree, instance)
         if not hair:
             # Vertex TEXCOORD1 is transformed by BaseMap_ST before snow sampling.
             base = tuple(item for item in tree.nodes if item.type == 'TEX_IMAGE' and item.get('source_slot') == '_BaseMap')
@@ -250,7 +277,9 @@ def attach_profile_hair_fur_snow(profile_path: Path, controls: bpy.types.ShaderN
             'shader_sha256': source.shader_sha256, 'instance': instance.name, 'kernel': instance.node_tree.name,
             'state': state.name, 'channels': channels, 'targets': target_rows,
             'wet_before_snow': wet,
-            'host_lighting_scope': 'Existing Hair main/strand/additional lighting' if hair else 'Existing retained PBR/artist diffuse; native Fur lighting not reconstructed'})
+            'host_lighting_scope': ('Existing Hair main/strand/additional lighting' if hair else
+                                    'Fur shell AO, HGRP diffuse and direct GGX with explicit lights' if tree.get(FUR_LIGHTING) else
+                                    'Retained PBR and artist diffuse on unsupported Fur variants')})
     return {'status': 'hair_fur_snow_connected', 'controls': controls.name, 'weather_source': source_record,
         'bindings': bindings, 'skipped': skipped, 'projection_attributes': attributes, 'hair_clock': hair_clock,
         'packed_texture': image.name, 'texture_sha256': profile.texture_sha256,
@@ -312,10 +341,15 @@ def verify_profile_hair_fur_snow(receipt: dict[str, object]) -> dict[str, object
             projection_node = linked_source(instance.inputs[label]).node
             if projection_node.type != 'ATTRIBUTE' or not projection_node.attribute_name:
                 raise AssertionError('Saved Hair/Fur explicit projection is disconnected')
-        channels = by_label(tree, 'R metallic / G specular / B AO / A smoothness')
-        if (linked_source(instance.inputs['Metallic Gloss B']) != channels.outputs['Blue']
-                or linked_source(channels.inputs[0]).node.get('source_slot') != '_MetallicGlossMap'):
-            raise AssertionError('Saved mapped Hair/Fur packed B mask differs')
+        mask: bpy.types.NodeSocket = instance.inputs['Metallic Gloss B']
+        if _unmasked_fur(tree):
+            if mask.is_linked or mask.default_value != 1.:
+                raise AssertionError(f'Scalar Fur snow must ignore the unused metallic texture: {tree.name}')
+        else:
+            channels = by_label(tree, 'R metallic / G specular / B AO / A smoothness')
+            if (linked_source(mask) != channels.outputs['Blue']
+                    or linked_source(channels.inputs[0]).node.get('source_slot') != '_MetallicGlossMap'):
+                raise AssertionError('Saved mapped Hair/Fur packed B mask differs')
         if row['family'] == 'HGRP/CharacterNPR_Hair' and row.get('wet_before_snow') is not None:
             from character_hair_wet_profile import verify_hair_wet_before_snow
             verify_hair_wet_before_snow(tree, _object(row['wet_before_snow'], 'Hair wet binding'))

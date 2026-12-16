@@ -18,9 +18,11 @@ from audit_character_materials import source_geometry_digest
 from character_fur_curve_weather import CurveTextureBinding, attach_fur_curve_snow, curve_attribute_hashes, texture_binding
 from character_fur_geometry import (
     FurGeometryParameters, attach_source_fur_skin_deformation, build_source_fur_curves,
-    detect_shell_series, interpolate_source_fur_guides, vertex_uvs,
+    detect_shell_series, fur_radius_scale, interpolate_source_fur_guides, vertex_uvs,
 )
+from character_fur_source_shell import reserve_fur_transparency
 from character_fur_texture_contract import null_fur_direction_alpha
+from character_fur_transmission import FUR_LIGHTING
 from character_hair_fur_snow_profile import HairFurSnowProfile, read_hair_fur_snow_profile
 from character_wetfilm_profile import file_digest, verified_file
 from character_windows_paths import io_path
@@ -359,6 +361,17 @@ def apply_source_fur_dye(group: bpy.types.ShaderNodeTree, mesh: bpy.types.Mesh,
             'scale': list(scale), 'offset': list(offset)}
 
 
+def _fit_plain_fur(guides: bpy.types.Object, layers: tuple[float, ...], radius: float) -> int:
+    """Taper the host preview without altering the recovered strand paths."""
+    coordinates: np.ndarray = np.clip(np.asarray(layers, dtype=np.float32), 0.0, 1.0)
+    radii: np.ndarray = radius * fur_radius_scale(coordinates, 0.001, 3.0)
+    guides.data.attributes['radius'].data.foreach_set('value', np.tile(radii, len(guides.data.curves)))
+    # EEVEE's single-pixel strands ignore the authored radius, including at the tips.
+    for scene in guides.users_scene:
+        scene.render.hair_type = 'STRIP'
+    return reserve_fur_transparency(guides, len(layers))
+
+
 def attach_profile_fur_curves(
     profile: FurCurvesBuildProfile | None,
     source_dir: Path,
@@ -429,6 +442,9 @@ def attach_profile_fur_curves(
     built = build_source_fur_curves(source_mesh, series, direction_alpha, base.texture.image,
                                     profile.uv_layer, base_scale, base_offset, tint, parameters, collection, helpers)
     bind_guides = bpy.data.objects[built.object_name]
+    required_bounces: int | None = None
+    if group.get(FUR_LIGHTING):
+        required_bounces = _fit_plain_fur(bind_guides, series[0].parameters, profile.radius_meters)
     dye = apply_source_fur_dye(group, source_mesh.data, bind_guides, profile.uv_layer, helpers)
     interpolation = interpolate_source_fur_guides(source_mesh, bind_guides, profile.root_material_slot, collection)
     curves = bpy.data.objects[interpolation.object_name]
@@ -496,12 +512,18 @@ def attach_profile_fur_curves(
         'source_geometry_preserved': True,
         'collection': collection.name,
         'bind_guides': asdict(built),
+        'cycles_transparent_bounces_required': required_bounces,
         'interpolation': asdict(interpolation),
         'skin_binding': asdict(skin),
         'curve_weather': weather,
         'source_curve_approximation': 'Source Fur shell layers are converted to visible editable Blender Curves; original Mesh shell remains visible. The source host expansion, sampling and snow kernel remain explicit approximations, not captured runtime Curves.',
         'selection_mode': 'verified_source_profile',
     }
+
+
+def candidate_mesh_identity(row: object) -> tuple[str, str]:
+    """Normalize both visible mesh records and hidden LOD source/path pairs."""
+    return _identity(_object(row, 'Fur candidate').get('source_mesh_identity'), 'candidate identity')
 
 
 def verify_profile_fur_curves(receipt: dict[str, object]) -> dict[str, object]:
@@ -513,8 +535,7 @@ def verify_profile_fur_curves(receipt: dict[str, object]) -> dict[str, object]:
             raise ValueError('Prepared Curves receipt requires entries and hidden sources')
         if receipt.get('status') != 'completed' or receipt.get('source_mesh_candidates') != len(entries) + len(skipped):
             raise AssertionError('Prepared Curves candidate count or completion status differs')
-        identities = tuple(_identity(_object(row, 'Curves candidate').get('source_mesh_identity'), 'candidate identity')
-                           for row in entries + skipped)
+        identities = tuple(candidate_mesh_identity(row) for row in entries + skipped)
         if len(set(identities)) != len(identities):
             raise AssertionError('Prepared Curves receipt repeats a source mesh')
         preparation_row = _object(receipt.get('preparation'), 'preparation reference')

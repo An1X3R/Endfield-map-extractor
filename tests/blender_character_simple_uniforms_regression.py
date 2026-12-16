@@ -19,7 +19,7 @@ from character_material_variant import (
     source_materials, verify_material_variant,
 )
 from character_shader_uniforms import (
-    INPUT_MARKER, MARKER, migrate_shader_uniforms, verify_shader_uniforms,
+    COLUMN_PREFIX, INPUT_MARKER, MARKER, migrate_shader_uniforms, verify_shader_uniforms,
 )
 from character_simple_materials import clone_source_socket
 
@@ -52,7 +52,8 @@ def _verify_matrix_values(scene: bpy.types.Scene) -> int:
             target = variable.targets[0]
             key = json.loads(curve.data_path[1:-1])
             expected = float(target.id.evaluated_get(graph).path_resolve(target.data_path))
-            actual = float(obj.evaluated_get(graph)[key])
+            value = obj.evaluated_get(graph)[key]
+            actual = float(value[curve.array_index] if key.startswith(COLUMN_PREFIX) else value)
             if abs(actual - expected) > 1e-7:
                 raise AssertionError(f'Cloned matrix receiver is stale: {obj.name}/{key}; actual={actual}, expected={expected}')
             checked += 1
@@ -66,13 +67,14 @@ def _verify_ambiguous_copy(scene: bpy.types.Scene) -> None:
                   for node in tree.nodes if INPUT_MARKER in node)
     document = json.loads(source[INPUT_MARKER])
     key = document['variables'][0]['key']
+    row: int = int(document['variables'][0]['path'][-2]) if key.startswith(COLUMN_PREFIX) else 0
     owner = next(obj for obj in scene.objects if key in obj)
     conflicting = owner.copy()
     scene.collection.objects.link(conflicting)
     anchor = bpy.data.objects.new('Conflicting matrix anchor', None)
     scene.collection.objects.link(anchor)
     curve = next(curve for curve in conflicting.animation_data.drivers
-                 if curve.data_path == '[' + json.dumps(key) + ']')
+                 if curve.data_path == '[' + json.dumps(key) + ']' and curve.array_index == row)
     curve.driver.variables[0].targets[0].id = anchor
     material = bpy.data.materials.new('Receiver-free copied receipt')
     material.use_nodes = True
@@ -84,7 +86,7 @@ def _verify_ambiguous_copy(scene: bpy.types.Scene) -> None:
     component = tree.nodes.new('ShaderNodeSeparateXYZ')
     matrix = tree.nodes.new('ShaderNodeCombineXYZ')
     tree.links.new(attribute.outputs['Vector'], component.inputs[0])
-    tree.links.new(component.outputs['X'], matrix.inputs[0])
+    tree.links.new(component.outputs[row], matrix.inputs[0])
     attribute[INPUT_MARKER] = json.dumps({**document, 'tree': tree.name,
         'node': matrix.name, 'path': matrix.inputs[0].path_from_id('default_value'),
         'result_node': component.name})

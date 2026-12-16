@@ -325,6 +325,11 @@ def _point_values(data: bpy.types.Curves, name: str, kind: str, field: str, dime
     return values.reshape(len(data.points), dimensions)
 
 
+def fur_radius_scale(coordinate: np.ndarray, tip_ratio: float, exponent: float) -> np.ndarray:
+    """Map a normalized shell coordinate to a host strand radius multiplier."""
+    return tip_ratio + (1 - tip_ratio) * np.power(1 - coordinate, exponent)
+
+
 def copy_fur_radius_profile(source_curves: bpy.types.Object,
                             tip_radius_ratio: float,
                             profile_exponent: float,
@@ -356,7 +361,7 @@ def copy_fur_radius_profile(source_curves: bpy.types.Object,
             raise ValueError('Source shell track coordinate must be increasing with a nonzero root-to-tip span')
         coordinate = (values-values[0])/(values[-1]-values[0])
         coordinates[start:start+count] = coordinate
-        profile[start:start+count] = tip_radius_ratio + (1-tip_radius_ratio)*np.power(1-coordinate, profile_exponent)
+        profile[start:start+count] = fur_radius_scale(coordinate, tip_radius_ratio, profile_exponent)
     result_radius = source_radius*profile
     candidate = source_curves.copy()
     candidate.data = source_curves.data.copy()

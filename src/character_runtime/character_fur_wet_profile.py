@@ -8,6 +8,8 @@ import math
 import bpy
 
 from attach_character_weather_surface import linked_source
+from character_fur_transmission import FUR_AO_BLEND, FUR_LIGHTING, fur_transmission_input
+from patch_character_hgrp import by_label
 from character_node_graph import node
 
 
@@ -42,6 +44,13 @@ def attach_fur_wet_before_snow(tree: bpy.types.ShaderNodeTree,
         wet.inputs[name].default_value = value
     for name in ('Albedo', 'Shadow Color', 'Roughness'):
         tree.links.new(wet.outputs[name], snow.inputs[name])
+    transmission: bpy.types.NodeSocket | None = fur_transmission_input(tree)
+    if transmission is not None:
+        if transmission.is_linked or not math.isclose(transmission.default_value, values['Fur TT'], abs_tol=1e-7):
+            raise ValueError(f'Expected the dry Fur TT input before applying weather: {tree.name}')
+        tree.links.new(wet.outputs['Fur TT'], transmission)
+    if tree.get(FUR_LIGHTING):
+        tree.links.new(wet.outputs['AO Lift'], by_label(tree, FUR_AO_BLEND).inputs['Factor'])
     tree['fur_wet_binding'] = 'HGRPFurWetBeforeSnow/1'
     return {'format': 'HGRPFurWetBeforeSnow/1', 'instance': wet.name,
             'kernel': wet.node_tree.name, 'snow': snow.name, 'state': state.name,
@@ -50,9 +59,10 @@ def attach_fur_wet_before_snow(tree: bpy.types.ShaderNodeTree,
             'sources': {name: {'node': socket.node.name,
                 'output_index': list(socket.node.outputs).index(socket)} for name, socket in sources.items()},
             'live_outputs': ['Albedo', 'Shadow Color', 'Roughness'],
-            'fur_tt_consumer': False,
+            'fur_tt_consumer': transmission is not None,
             'height_scope': 'Shared explicit host world height and weather controls; no live Fur draw capture.',
-            'lighting_scope': 'Retained host Fur PBR/artist diffuse; native FurTT lighting remains unconnected.'}
+            'lighting_scope': ('Wet FurTT drives source shell transmission before the diffuse ramp.'
+                               if transmission is not None else 'Physical Curves retain their own BSDF.')}
 
 
 def verify_fur_wet_before_snow(tree: bpy.types.ShaderNodeTree,
@@ -78,7 +88,12 @@ def verify_fur_wet_before_snow(tree: bpy.types.ShaderNodeTree,
     for name in receipt['live_outputs']:
         if linked_source(snow.inputs[name]) != wet.outputs[name]:
             raise AssertionError('Saved Fur wet output no longer feeds snow: ' + name)
-    if wet.outputs['Fur TT'].is_linked:
-        raise AssertionError('FurTT has no verified host lighting consumer')
+    transmission: bpy.types.NodeSocket | None = fur_transmission_input(tree)
+    if tree.get(FUR_LIGHTING) and linked_source(by_label(tree, FUR_AO_BLEND).inputs['Factor']) != wet.outputs['AO Lift']:
+        raise AssertionError(f'Saved wet Fur occlusion input changed: {tree.name}')
+    targets: tuple[bpy.types.NodeSocket, ...] = tuple(link.to_socket for link in wet.outputs['Fur TT'].links)
+    expected: tuple[bpy.types.NodeSocket, ...] = (transmission,) if transmission is not None else ()
+    if targets != expected or receipt['fur_tt_consumer'] != bool(expected):
+        raise AssertionError(f'Saved wet Fur TT lighting target changed: {tree.name}')
     return {'status': 'passed', 'live_wet_to_snow_channels': len(receipt['live_outputs']),
-            'fur_tt_consumer': False}
+            'fur_tt_consumer': bool(expected)}

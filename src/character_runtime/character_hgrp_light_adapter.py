@@ -28,11 +28,14 @@ def scalar_property_driver(socket: bpy.types.NodeSocket, light: bpy.types.Light,
     target = variable.targets[0]; target.id_type = 'LIGHT'; target.id = light; target.data_path = data_path
 
 
+SUN_EXPRESSIONS: tuple[str, str, str] = (
+    'cos(z)*sin(y)*cos(x)+sin(z)*sin(x)', 'sin(z)*sin(y)*cos(x)-cos(z)*sin(x)', 'cos(y)*cos(x)')
+
+
 def bind_main_light(light: bpy.types.Object) -> None:
     if light.type != 'LIGHT' or light.data.type != 'SUN':
         raise ValueError('The HGRP directional preview adapter requires a Blender Sun')
-    expressions = ('cos(z)*sin(y)*cos(x)+sin(z)*sin(x)', 'sin(z)*sin(y)*cos(x)-cos(z)*sin(x)', 'cos(y)*cos(x)')
-    for axis, expression in zip('XYZ', expressions):
+    for axis, expression in zip('XYZ', SUN_EXPRESSIONS, strict=True):
         socket = labelled_control('Light Direction ' + axis, 'VALUE').outputs[0]
         driver = socket.driver_add('default_value').driver
         driver.type = 'SCRIPTED'; driver.expression = expression

@@ -38,7 +38,7 @@ class ENDFIELD_AP_character_tools(bpy.types.AddonPreferences):
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
-        layout.label(text='终末地 · 角色工具 0.1.9')
+        layout.label(text='终末地 · 角色工具 0.1.10')
         layout.label(text='选择提取器导出的角色或骨架：N 侧栏 → 终末地。')
         layout.label(text='天气参数位于材质属性 → 终末地 · 天气。')
         layout.label(text='服装特效位于材质属性 → 终末地 · 服装特效；0 关闭，1 为源强度。')
@@ -74,7 +74,7 @@ class ENDFIELD_PT_character_tools_addon(bpy.types.Panel):
     bl_order = 10
 
     def draw(self, context: bpy.types.Context) -> None:
-        self.layout.label(text='角色工具 0.1.9 · 已启用', icon='CHECKMARK')
+        self.layout.label(text='角色工具 0.1.10 · 已启用', icon='CHECKMARK')
         self.layout.label(text='选择导出的角色网格或骨架')
         self.layout.operator('endfield.refresh_character_tools', icon='FILE_REFRESH')
 

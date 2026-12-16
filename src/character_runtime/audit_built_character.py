@@ -32,6 +32,7 @@ def main(args: argparse.Namespace) -> None:
     from extractor_core.digests import sha256_bytes, sha256_path
     from audit_character_materials import source_geometry_digest_with_visibility
     from attach_character_live_shadows import SHADOW_MODIFIER
+    from character_fill_fields import verified_fill_modifier
     from preview_character import verify_saved_static_bind_pose
     from review_character_skin_lights import refresh
     from review_character_live_shadows import shadow_fields, field_summary
@@ -252,6 +253,14 @@ def main(args: argparse.Namespace) -> None:
         if modifier is None:
             raise AssertionError(f'Missing live shadow receiver modifier: {name}')
         obj.modifiers.remove(modifier)
+    # The source hash predates both shading modifiers. Leave all deformation modifiers in the audit.
+    for name in names:
+        obj = bpy.data.objects[name]
+        fill: bpy.types.NodesModifier | None = verified_fill_modifier(obj)
+        if fill is None:
+            continue
+        fill.driver_remove('show_viewport')
+        obj.modifiers.remove(fill)
     refresh()
     after = source_geometry_digest_with_visibility(names, source_visibility)
     if after != original_geometry:

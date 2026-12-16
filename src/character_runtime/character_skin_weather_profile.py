@@ -12,7 +12,7 @@ from typing import Callable, Mapping
 import bpy
 
 from attach_character_weather_surface import WeatherProjection, bind_skin_wet_surface, bind_weather_surface, attach_weather_clock
-from character_node_graph import math_node, node
+from character_node_graph import math_node, node as create_node
 from character_skin_rain import build_skin_rain
 from character_weather_nodes import (
     WeatherOverride, WeatherUniforms, make_native_skin_snow, make_weather_controls,
@@ -199,10 +199,8 @@ def ensure_projection_attributes(objects: tuple[bpy.types.Object, ...], profile:
 
 
 def weather_control_value(controls: bpy.types.ShaderNodeTree, label: str) -> float:
-    matches = tuple(node for node in controls.nodes if node.type == "VALUE" and node.label == label)
-    if len(matches) != 1:
-        raise ValueError(f"Expected exactly one Skin weather control: group={controls.name}; label={label}; matches={len(matches)}")
-    return float(matches[0].outputs[0].default_value)
+    from character_weather_panel import weather_socket
+    return float(weather_socket(controls, label).default_value)
 
 
 def ensure_time_output(controls: bpy.types.ShaderNodeTree, time_x: float,
@@ -253,7 +251,7 @@ def attach_skin_weather_timeline(controls: bpy.types.ShaderNodeTree,
     clock.nodes.new("NodeGroupOutput")
     attach_weather_clock(clock, bpy.context.scene, 0.05,
                          "Editable Blender timeline; existing Skin kernel Time X uses seconds / 20. Not captured game time.")
-    instance = node(controls, "ShaderNodeGroup", "Rain timeline - speed inside", "Explicit Weather Clock")
+    instance = create_node(controls, "ShaderNodeGroup", "Rain timeline - speed inside", "Explicit Weather Clock")
     instance.node_tree = clock
     offset = next(item for item in controls.nodes if item.type == "VALUE" and item.label == "Preview Time X")
     time = math_node(controls, "ADD", offset.outputs[0], instance.outputs["Native Time X"],

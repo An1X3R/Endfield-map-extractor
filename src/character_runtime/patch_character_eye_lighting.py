@@ -103,7 +103,7 @@ def patch_eye_groups(
     patched: list[dict[str, str]] = []
     for group in groups:
         source_parameters(group)
-        result = build_eye_matcap_branch(group, layout, shared_state_group, diffuse_group)
+        result = build_eye_matcap_branch(group, layout, shared_state_group, diffuse_group, None)
         patched.append(result)
     return patched
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import bpy
-from character_node_graph import node, math_node, color_mix
+from character_node_graph import INVERSE_VIEW_Z, node, math_node, color_mix
 from character_weather_nodes import vector_math, combine_vector
 from patch_character_hgrp import by_label
 
@@ -69,7 +69,7 @@ def attach_skin_specular(tree: bpy.types.ShaderNodeTree,kernel: bpy.types.Shader
     surface=next(n for n in tree.nodes if n.type=='BSDF_PRINCIPLED')
     geo=node(tree,'ShaderNodeNewGeometry','Skin main specular geometry',section)
     normal=surface.inputs['Normal'].links[0].from_socket if surface.inputs['Normal'].is_linked else geo.outputs['Normal']
-    camera=node(tree,'ShaderNodeVectorTransform','Skin main specular camera frame',section);camera.vector_type='VECTOR';camera.convert_from='CAMERA';camera.convert_to='WORLD';camera.inputs[0].default_value=(0.,0.,1.)
+    camera=node(tree,'ShaderNodeVectorTransform','Skin main specular camera frame',section);camera.vector_type='VECTOR';camera.convert_from='CAMERA';camera.convert_to='WORLD';camera.inputs[0].default_value=INVERSE_VIEW_Z
     shading=node(tree,'ShaderNodeGroup','Compiled Skin main-light GGX',section);shading.node_tree=kernel
     artist=by_label(tree,'Artist global state - not game constants')
     diffuse=by_label(tree,'Verified local HGRP diffuse equations')

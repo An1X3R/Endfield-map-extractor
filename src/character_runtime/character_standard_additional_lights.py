@@ -12,8 +12,11 @@ from dataclasses import dataclass
 import json
 import math
 
+from character_additional_light_state import bind_punctual_state
 from character_node_graph import color_mix, math_node, node
+from character_npr_nodes import main_light_chroma
 from character_standard_lighting import LABEL as MAIN_LABEL
+from character_standard_layers import layered_punctual, light_channels
 from patch_character_hgrp import by_label
 
 
@@ -93,6 +96,36 @@ def _finite(value: object, label: str) -> float:
     return float(value)
 
 
+def _finish_main_light(
+    tree: bpy.types.ShaderNodeTree,
+    main_light: bpy.types.NodeSocket,
+    alpha: bpy.types.NodeSocket,
+    premul: float,
+) -> bpy.types.NodeSocket:
+    """Apply alpha to diffuse and emission, keeping both specular lobes unscaled."""
+    ordinary = by_label(tree, 'NPR bus plus ordinary Standard GGX')
+    base = ordinary.inputs[1].links[0].from_socket
+    emission: bpy.types.NodeSocket | None = None
+    if base.node.label == 'HGRP diffuse plus source emission':
+        emission = base.node.inputs[2].links[0].from_socket
+        base = base.node.inputs[1].links[0].from_socket
+    main: bpy.types.Node = by_label(tree, MAIN_LABEL)
+    if 'Coat Diffuse' in main.outputs:
+        base = color_mix(tree, 'MULTIPLY', 1., base, main.outputs['Coat Diffuse'], 'Diffuse under clearcoat', SECTION)
+    if premul != 0.0:
+        factor = math_node(tree, 'ADD', 1.0 - premul,
+                           math_node(tree, 'MULTIPLY', alpha, premul, 'Main alpha term', SECTION),
+                           'Main diffuse and emission alpha', SECTION)
+        base = color_mix(tree, 'MULTIPLY', 1.0, base, factor, 'Premultiplied Standard diffuse', SECTION)
+        if emission is not None:
+            emission = color_mix(tree, 'MULTIPLY', 1.0, emission, factor, 'Premultiplied Standard emission', SECTION)
+    tree.links.new(base, ordinary.inputs[1])
+    result = main_light_chroma(tree, main_light)
+    if emission is None:
+        return result
+    return color_mix(tree, 'ADD', 1.0, result, emission, 'Standard emission after main chroma', SECTION)
+
+
 def attach_standard_default_lights(
     tree: bpy.types.ShaderNodeTree, kernel: bpy.types.ShaderNodeTree,
     states: Sequence[bpy.types.ShaderNodeTree], settings: Sequence[StandardAdditionalSettings],
@@ -120,7 +153,6 @@ the caller, not an invented native record. Existing source alpha stays intact.
             raise ValueError('Standard color normalization must be in [0,1] and specular weight nonnegative')
     main = by_label(tree, MAIN_LABEL)
     diffuse = by_label(tree, 'Verified local HGRP diffuse equations')
-    surface = by_label(tree, 'CharacterNPR shared Eevee / Cycles surface')
     emission = by_label(tree, 'Artist-lit NPR diffuse - shared engines')
     original = _source(emission, 'Color')
     values = json.loads(tree['source_floats'])
@@ -140,10 +172,18 @@ the caller, not an invented native record. Existing source alpha stays intact.
     alpha = math_node(tree, 'MULTIPLY', textures[0].outputs['Alpha'], base_alpha, 'Source additional base alpha', SECTION)
     bindings = {
         'Position': geometry.outputs['Position'], 'View': geometry.outputs['Incoming'],
-        'Normal': _source(surface, 'Normal'), 'Specular Normal': _source(main, 'Normal'),
+        'Normal': _source(main, 'Normal'), 'Specular Normal': _source(main, 'Normal'),
         'Specular Color': main.outputs['Specular Color'], 'NPR Color': diffuse.outputs['NPR Color'],
         'Cast Shadow': _source(diffuse, 'Cast Shadow'), 'Base Alpha': alpha,
     }
+    channels: tuple[str, ...] = light_channels(main)
+    if channels:
+        punctual: bpy.types.ShaderNodeTree = by_label(kernel, 'Shared punctual GGX and attenuation').node_tree
+        layered: bpy.types.ShaderNodeTree = layered_punctual(punctual, main)
+        layout(layered)
+        kernel = build_standard_default_light('EF Standard layered additional lights', layered)
+        kernel['scope'] = 'Compiled Standard mode-zero response with source direct lobes and host attenuation.'
+        bindings.update((key, main.outputs[key]) for key in channels)
     total: bpy.types.NodeSocket | None = None
     for state, record in zip(states, settings, strict=True):
         light = node(tree, 'ShaderNodeGroup', 'Live additional Standard state ' + state['bound_light'], SECTION)
@@ -152,10 +192,7 @@ the caller, not an invented native record. Existing source alpha stays intact.
         response.node_tree = kernel
         for label, source in bindings.items():
             tree.links.new(source, response.inputs[label])
-        for target, source in (('Light Position', 'Position'), ('Light Axis', 'Toward Axis'), ('Light Color', 'Color')):
-            tree.links.new(light.outputs[source], response.inputs[target])
-        for label in ('Energy', 'Energy Scale', 'Range', 'Visibility', 'Enabled', 'Is Directional', 'Is Spot', 'Spot Size', 'Spot Blend'):
-            tree.links.new(light.outputs[label], response.inputs[label])
+        bind_punctual_state(tree, light, response)
         roughness = main.inputs['Perceptual Roughness']
         if roughness.is_linked:
             tree.links.new(_source(main, 'Perceptual Roughness'), response.inputs['Perceptual Roughness'])
@@ -170,7 +207,8 @@ the caller, not an invented native record. Existing source alpha stays intact.
             tree, 'ADD', 1., total, response.outputs['Contribution'], 'Sum Standard light ' + state['bound_light'], SECTION)
     if total is None:
         raise AssertionError('Standard light binding produced no contribution')
-    added = color_mix(tree, 'ADD', 1., original, total, 'NPR bus plus additional Standard lights', SECTION)
+    lit = _finish_main_light(tree, original, alpha, premul)
+    added = color_mix(tree, 'ADD', 1., lit, total, 'NPR bus plus additional Standard lights', SECTION)
     tree.links.new(added, emission.inputs['Color'])
     tree['standard_additional_lights_connected'] = len(states)
     layout(kernel)

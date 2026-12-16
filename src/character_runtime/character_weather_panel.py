@@ -10,6 +10,8 @@ import bpy
 
 
 TEXT_NAME = 'Endfield Weather Panel.py'
+WEATHER_CONTROLLER: str = 'ef_weather_controller'
+WEATHER_EQUATIONS: str = 'ef_weather_equations'
 CONTROL_ROWS = (
     ('User Override Weight', '手动控制权重'),
     ('User Effect Z', '湿润度'),
@@ -35,6 +37,11 @@ def weather_groups(material: bpy.types.Material) -> tuple[bpy.types.NodeTree, ..
         if not selection['weather']['effects']:
             return ()
         simple_only = selection['mode'] == 'simplified' and selection['weather']['quality'] == 'simple'
+    if WEATHER_CONTROLLER in material:
+        controls: object = material[WEATHER_CONTROLLER]
+        if not isinstance(controls, bpy.types.ShaderNodeTree) or WEATHER_EQUATIONS not in controls:
+            raise ValueError(f'Invalid live weather controls: {material.name}')
+        return (controls,)
     pending = [material.node_tree] if material.use_nodes else []
     visited: set[int] = set()
     matches: list[bpy.types.NodeTree] = []
@@ -60,7 +67,13 @@ def weather_groups(material: bpy.types.Material) -> tuple[bpy.types.NodeTree, ..
 
 
 def weather_socket(tree: bpy.types.NodeTree, label: str) -> bpy.types.NodeSocket:
-    """Return the original scalar socket; no duplicate state or update driver."""
+    """Resolve the editable control, including checks starting from the live equation tree."""
+    if label.startswith('User ') and tree.get('ef_weather_packed'):
+        owners: tuple[bpy.types.NodeTree, ...] = tuple(
+            item for item in bpy.data.node_groups if item.get(WEATHER_EQUATIONS) == tree)
+        if len(owners) != 1:
+            raise ValueError(f'Weather controls are missing or ambiguous: tree={tree.name}, count={len(owners)}')
+        tree = owners[0]
     matches = tuple(node for node in tree.nodes if node.bl_idname == 'ShaderNodeValue' and node.label == label)
     if len(matches) != 1:
         raise ValueError(f'Weather control must be unique: tree={tree.name}, label={label}, count={len(matches)}')
@@ -109,8 +122,13 @@ class ENDFIELD_PT_material_clothing_effects(bpy.types.Panel):
             layout.prop(socket, 'default_value', text='特效强度 ' + str(index))
 
 
+def _tag_weather_inputs(tree: bpy.types.NodeTree) -> None:
+    """Propagate native socket edits to object drivers without recompiling the material."""
+    tree.update_tag()
+
+
 class ENDFIELD_PT_material_weather(bpy.types.Panel):
-    """Present existing shader values without changing their evaluation."""
+    """Edit scalar weather inputs shared by the selected character's materials."""
 
     bl_label = '终末地 · 天气'
     bl_idname = 'ENDFIELD_PT_material_weather'
@@ -118,6 +136,23 @@ class ENDFIELD_PT_material_weather(bpy.types.Panel):
     bl_region_type = 'WINDOW'
     bl_context = 'material'
     bl_order = -1
+    _watched: set[int] = set()
+
+    @classmethod
+    def unregister(cls) -> None:
+        bpy.msgbus.clear_by_owner(cls)
+        cls._watched.clear()
+
+    @classmethod
+    def watch(cls, tree: bpy.types.NodeTree) -> None:
+        """Subscribe lazily, including characters appended after panel registration."""
+        if WEATHER_EQUATIONS not in tree or tree.as_pointer() in cls._watched:
+            return
+        for label, _ in CONTROL_ROWS:
+            socket: bpy.types.NodeSocket = weather_socket(tree, label)
+            bpy.msgbus.subscribe_rna(key=socket.path_resolve('default_value', False), owner=cls,
+                                     args=(tree,), notify=_tag_weather_inputs)
+        cls._watched.add(tree.as_pointer())
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
@@ -129,6 +164,7 @@ class ENDFIELD_PT_material_weather(bpy.types.Panel):
         layout.label(text='共用此天气组的材质同步变化', icon='INFO')
         layout.label(text='强度 0–1；水面高度为世界坐标')
         for tree in weather_groups(context.material):
+            type(self).watch(tree)
             box = layout.box()
             if tree.get('endfield_simple_weather') or tree.get('endfield_weather_selected_effects'):
                 box.label(text='简化天气 · 独立材质控制' if tree.get('endfield_simple_weather') else '精细天气 · 已选效果')

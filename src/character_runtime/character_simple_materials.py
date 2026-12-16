@@ -306,7 +306,7 @@ def _remap_input_receipts(tree: bpy.types.ShaderNodeTree) -> None:
         if len(links) != 1 or links[0].to_node.bl_idname != 'ShaderNodeSeparateXYZ':
             raise ValueError(f'Cloned matrix uniform requires one exact component extractor: {tree.name}/{attribute.name}')
         component = links[0].to_node
-        destinations = tuple(component.outputs['X'].links)
+        destinations = tuple(link for output in component.outputs for link in output.links)
         if (len(destinations) != 1 or destinations[0].to_node.bl_idname != 'ShaderNodeCombineXYZ'
                 or destinations[0].to_socket.is_output):
             raise ValueError(f'Cloned matrix uniform requires one Combine XYZ input: {tree.name}/{attribute.name}')

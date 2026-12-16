@@ -17,9 +17,9 @@ SUPPORTED_OUTLINE_SHADERS = frozenset((
 CONTRACT = "EndfieldCharacterOutlineHull/1"
 SCOPE = (
     "Editable inverted-hull preview shared by Eevee and Cycles. Width conversion is an artistic "
-    "local-space meter scale, not native screen-pixel equivalence. Source pass depth, stencil, "
-    "render order, source offset-Z behavior, exact outline-mask channel arithmetic and average-normal "
-    "baking and material mixing across source passes are not reproduced. "
+    "local-space meter scale. Render camera rays carry the material depth bias. Free viewports "
+    "use the width mask alone. Native pixel widths, stencil, draw order, averaged normals and "
+    "material mixing across source passes are not reproduced. "
     "Source alpha clipping is approximated with a host threshold and may differ from source pass semantics."
 )
 
@@ -430,8 +430,7 @@ def _outline_material(
         )
     }, sort_keys=True)
     material["outline_mask_host_composition"] = (
-        "Source RGB luminance drives outline coverage and source RGB multiplies outline tint; "
-        "native channel semantics are not recovered."
+        "Red controls expansion. Green scales the source depth bias along the render camera ray."
     )
     tree = material.node_tree
     if tree is None:
@@ -478,38 +477,24 @@ def _outline_material(
         tree.links.new(base_alpha, alpha_gate.inputs[0])
         source_coverage = alpha_gate.outputs[0]
     if bool(config["use_tint_controls"]):
-        hue = _shader_node(tree, "ShaderNodeHueSaturation", "Source Brightness and Saturation (approximate)", (450, 350))
-        hue.inputs["Hue"].default_value = 0.5
-        hue.inputs["Saturation"].default_value = cast(float, config["saturation"])
-        hue.inputs["Value"].default_value = cast(float, config["brightness"])
-        hue.inputs["Fac"].default_value = 1.0
-        tree.links.new(emission_color, hue.inputs["Color"])
-        emission_color = hue.outputs[0]
+        brightness: bpy.types.Node = _shader_node(tree, "ShaderNodeVectorMath", "Outline Brightness", (0, 450))
+        brightness.operation = "SCALE"
+        brightness.inputs["Scale"].default_value = cast(float, config["brightness"])
+        tree.links.new(emission_color, brightness.inputs[0])
+        luma: bpy.types.Node = _shader_node(tree, "ShaderNodeVectorMath", "Linear Outline Luminance", (240, 650))
+        luma.operation = "DOT_PRODUCT"
+        luma.inputs[1].default_value = (0.2126729, 0.7151522, 0.0721750)
+        tree.links.new(brightness.outputs["Vector"], luma.inputs[0])
+        # The native lerp extrapolates for saturation above one.
+        saturation: bpy.types.Node = _shader_node(tree, "ShaderNodeMix", "Outline Saturation", (470, 450))
+        saturation.data_type = "RGBA"
+        saturation.clamp_factor = False
+        saturation.clamp_result = False
+        saturation.inputs["Factor"].default_value = cast(float, config["saturation"])
+        tree.links.new(luma.outputs["Value"], saturation.inputs["A"])
+        tree.links.new(brightness.outputs["Vector"], saturation.inputs["B"])
+        emission_color = saturation.outputs["Result"]
     tree.links.new(emission_color, emission.inputs["Color"])
-    if bool(config["mask_enabled"]):
-        mask_texture = cast(dict[str, object], config["mask_texture"])
-        mask_sample = _texture_sample(tree, mask_texture, "OutlineMask", (-900, -450))
-        mask_luminance = _shader_node(tree, "ShaderNodeRGBToBW", "Outline mask RGB luminance (approximate)", (-250, -350))
-        tree.links.new(mask_sample.outputs["Color"], mask_luminance.inputs["Color"])
-        mask_influence = _shader_node(tree, "ShaderNodeValue", "Outline Mask Influence (editable)", (180, -250))
-        mask_influence.outputs[0].default_value = 1.0
-        mask_delta = _shader_node(tree, "ShaderNodeMath", "Mask luminance minus full coverage", (180, -450))
-        mask_delta.operation = "SUBTRACT"
-        mask_delta.inputs[1].default_value = 1.0
-        tree.links.new(mask_luminance.outputs[0], mask_delta.inputs[0])
-        scaled_delta = _shader_node(tree, "ShaderNodeMath", "Editable mask influence", (430, -350))
-        scaled_delta.operation = "MULTIPLY"
-        tree.links.new(mask_delta.outputs[0], scaled_delta.inputs[0])
-        tree.links.new(mask_influence.outputs[0], scaled_delta.inputs[1])
-        mask_coverage = _shader_node(tree, "ShaderNodeMath", "Source outline mask coverage", (680, -300))
-        mask_coverage.operation = "ADD"
-        mask_coverage.inputs[1].default_value = 1.0
-        tree.links.new(scaled_delta.outputs[0], mask_coverage.inputs[0])
-        combined_coverage = _shader_node(tree, "ShaderNodeMath", "Mask × source alpha coverage", (900, -300))
-        combined_coverage.operation = "MULTIPLY"
-        tree.links.new(mask_coverage.outputs[0], combined_coverage.inputs[0])
-        tree.links.new(source_coverage, combined_coverage.inputs[1])
-        source_coverage = combined_coverage.outputs[0]
     backface_coverage = _shader_node(tree, "ShaderNodeMath", "Backfacing × source coverage", (1100, -100))
     backface_coverage.operation = "MULTIPLY"
     tree.links.new(geometry.outputs["Backfacing"], backface_coverage.inputs[0])
@@ -582,6 +567,194 @@ def _outline_geometry_group() -> bpy.types.GeometryNodeTree:
     return tree
 
 
+def _render_depth(
+    tree: bpy.types.GeometryNodeTree, surface: bpy.types.NodeSocket, depth: bpy.types.NodeSocket,
+) -> bpy.types.NodeSocket:
+    """Move render vertices along their camera rays, preserving projected XY after expansion."""
+    projection = tree.interface.new_socket(name="Orthographic Camera", in_out="INPUT", socket_type="NodeSocketBool")
+    projection.hide_in_modifier = True
+    camera: bpy.types.Node = _shader_node(tree, "GeometryNodeInputActiveCamera", "Render camera", (280, -950))
+    info: bpy.types.Node = _shader_node(tree, "GeometryNodeObjectInfo", "Camera to hull", (490, -950))
+    info.transform_space = "RELATIVE"
+    tree.links.new(camera.outputs[0], info.inputs["Object"])
+    inverse: bpy.types.Node = _shader_node(tree, "FunctionNodeInvertMatrix", "Hull to camera", (690, -800))
+    tree.links.new(info.outputs["Transform"], inverse.inputs["Matrix"])
+    position: bpy.types.Node = _shader_node(tree, "GeometryNodeInputPosition", "Expanded position", (690, -640))
+    local: bpy.types.Node = _shader_node(tree, "FunctionNodeTransformPoint", "Position in camera", (900, -620))
+    tree.links.new(position.outputs[0], local.inputs["Vector"])
+    tree.links.new(inverse.outputs[0], local.inputs["Transform"])
+    z: bpy.types.Node = _shader_node(tree, "ShaderNodeSeparateXYZ", "Camera Z", (1100, -840))
+    tree.links.new(local.outputs[0], z.inputs[0])
+    slope: bpy.types.Node = _shader_node(tree, "ShaderNodeVectorMath", "Perspective ray per unit Z", (1300, -620))
+    slope.operation = "DIVIDE"
+    tree.links.new(local.outputs[0], slope.inputs[0])
+    tree.links.new(z.outputs["Z"], slope.inputs[1])
+    ray: bpy.types.Node = _shader_node(tree, "GeometryNodeSwitch", "Parallel or perspective rays", (1510, -580))
+    ray.input_type = "VECTOR"
+    tree.links.new(tree.nodes["Editable Width Controls"].outputs[projection.identifier], ray.inputs["Switch"])
+    tree.links.new(slope.outputs[0], ray.inputs["False"])
+    ray.inputs["True"].default_value = (0.0, 0.0, 1.0)
+    direction: bpy.types.Node = _shader_node(tree, "FunctionNodeTransformDirection", "Ray in hull space", (1720, -560))
+    tree.links.new(info.outputs["Transform"], direction.inputs["Transform"])
+    tree.links.new(ray.outputs[0], direction.inputs["Direction"])
+    offset: bpy.types.Node = _shader_node(tree, "ShaderNodeVectorMath", "Source camera depth offset", (1930, -400))
+    offset.operation = "SCALE"
+    tree.links.new(direction.outputs[0], offset.inputs[0])
+    tree.links.new(depth, offset.inputs["Scale"])
+    push: bpy.types.Node = _shader_node(tree, "GeometryNodeSetPosition", "Depth along view ray", (2140, 80))
+    tree.links.new(surface, push.inputs["Geometry"])
+    tree.links.new(offset.outputs[0], push.inputs["Offset"])
+    # Free navigation uses the viewport view, which can differ from the scene camera.
+    viewport: bpy.types.Node = _shader_node(tree, "GeometryNodeIsViewport", "Free viewport", (2140, 500))
+    result: bpy.types.Node = _shader_node(tree, "GeometryNodeSwitch", "Use camera bias in renders", (2360, 300))
+    result.input_type = "GEOMETRY"
+    tree.links.new(viewport.outputs[0], result.inputs["Switch"])
+    tree.links.new(push.outputs[0], result.inputs["False"])
+    tree.links.new(surface, result.inputs["True"])
+    return result.outputs[0]
+
+
+def _bind_projection(modifier: bpy.types.NodesModifier) -> None:
+    """Track the active scene camera without binding materials to scene updates."""
+    projection = modifier.node_group.interface.items_tree.get("Orthographic Camera")
+    if projection is None:
+        return
+    path: str = '[' + json.dumps(projection.identifier) + ']'
+    driver: bpy.types.Driver = modifier.driver_add(path).driver
+    driver.type = "AVERAGE"
+    variable: bpy.types.DriverVariable = driver.variables.new()
+    variable.type = "CONTEXT_PROP"
+    target: bpy.types.DriverTarget = variable.targets[0]
+    target.context_property = "ACTIVE_SCENE"
+    target.data_path = "camera.data.type"
+
+
+def _outline_width_mask(
+    base: bpy.types.GeometryNodeTree,
+    masks: dict[int, dict[str, object]],
+    offsets: dict[int, float],
+    slot_count: int,
+) -> bpy.types.GeometryNodeTree:
+    """Sample masked widths on UV corners before averaging at shared vertices."""
+    has_depth: bool = any(offsets.values())
+    if not masks and not has_depth:
+        return base
+    tree: bpy.types.GeometryNodeTree = base.copy()
+    tree.name = "EF Character Outline Hull - Source Width Mask"
+    tree["outline_candidate_scope"] = SCOPE
+    uv: bpy.types.Node = _shader_node(tree, "GeometryNodeInputNamedAttribute", "Source UV0", (-2100, -540))
+    uv.data_type = "FLOAT_VECTOR"
+    uv.inputs["Name"].default_value = "UV0"
+    selected: bpy.types.NodeSocket | None = None
+    for slot, bias in offsets.items():
+        y: int = -530 - slot * 540
+        pair: bpy.types.Node = _shader_node(tree, "ShaderNodeCombineXYZ", f"Width and depth {slot}", (-1110, y))
+        pair.inputs["X"].default_value = 1.0
+        pair.inputs["Y"].default_value = -0.1 * bias
+        if slot in masks:
+            texture: dict[str, object] = masks[slot]
+            mapping: bpy.types.Node = _shader_node(tree, "ShaderNodeVectorMath", f"Mask ST {slot}", (-1900, y))
+            mapping.operation = "MULTIPLY_ADD"
+            tree.links.new(uv.outputs["Attribute"], mapping.inputs[0])
+            mapping.inputs[1].default_value = (*cast(tuple[float, float], texture["scale"]), 1.0)
+            mapping.inputs[2].default_value = (*cast(tuple[float, float], texture["offset"]), 0.0)
+            sample: bpy.types.Node = _shader_node(tree, "GeometryNodeImageTexture", f"OutlineMask {slot}", (-1700, y))
+            sample.inputs["Image"].default_value = cast(bpy.types.Image, texture["image"])
+            sample.extension = cast(str, texture["extension"])
+            sample.interpolation = "Linear"
+            tree.links.new(mapping.outputs["Vector"], sample.inputs["Vector"])
+            channels: bpy.types.Node = _shader_node(tree, "FunctionNodeSeparateColor", f"Width R {slot}", (-1500, y))
+            channels.mode = "RGB"
+            tree.links.new(sample.outputs["Color"], channels.inputs["Color"])
+            tree.links.new(channels.outputs["Red"], pair.inputs["X"])
+            if bias:
+                depth: bpy.types.Node = _shader_node(tree, "ShaderNodeMath", f"Depth G {slot}", (-1310, y - 160))
+                depth.operation = "MULTIPLY"
+                depth.inputs[1].default_value = -0.1 * bias
+                tree.links.new(channels.outputs["Green"], depth.inputs[0])
+                tree.links.new(depth.outputs[0], pair.inputs["Y"])
+        if slot_count == 1:
+            selected = pair.outputs[0]
+            continue
+        index: bpy.types.Node = _shader_node(tree, "GeometryNodeInputMaterialIndex", f"Slot {slot}", (-1320, y - 370))
+        compare: bpy.types.Node = _shader_node(tree, "FunctionNodeCompare", f"Match slot {slot}", (-1110, y - 240))
+        compare.data_type = "INT"
+        compare.operation = "EQUAL"
+        compare.inputs["B"].default_value = slot
+        tree.links.new(index.outputs[0], compare.inputs["A"])
+        choose: bpy.types.Node = _shader_node(tree, "GeometryNodeSwitch", f"Slot width {slot}", (-890, y))
+        choose.input_type = "VECTOR"
+        tree.links.new(compare.outputs[0], choose.inputs["Switch"])
+        if selected is not None:
+            tree.links.new(selected, choose.inputs["False"])
+        tree.links.new(pair.outputs[0], choose.inputs["True"])
+        selected = choose.outputs[0]
+    if selected is None:
+        raise ValueError(f"No width channel for outline slots: {tuple(masks)}")
+    corner: bpy.types.Node = _shader_node(tree, "GeometryNodeFieldOnDomain", "UV corner fields", (-675, -750))
+    corner.data_type = "FLOAT_VECTOR"
+    corner.domain = "CORNER"
+    tree.links.new(selected, corner.inputs["Value"])
+    separate: bpy.types.Node = _shader_node(tree, "ShaderNodeSeparateXYZ", "Width and render bias", (-470, -750))
+    tree.links.new(corner.outputs["Value"], separate.inputs[0])
+    influence = tree.interface.new_socket(name="Outline Mask Influence", in_out="INPUT", socket_type="NodeSocketFloat")
+    influence.min_value = 0.0
+    influence.max_value = 1.0
+    influence.default_value = 1.0
+    mix: bpy.types.Node = _shader_node(tree, "ShaderNodeMix", "Mask influence", (-270, -730))
+    mix.data_type = "FLOAT"
+    mix.inputs["A"].default_value = 1.0
+    tree.links.new(tree.nodes["Editable Width Controls"].outputs[influence.identifier], mix.inputs["Factor"])
+    tree.links.new(separate.outputs["X"], mix.inputs["B"])
+    width: bpy.types.Node = _shader_node(tree, "ShaderNodeMath", "Source width × red", (-325, -490))
+    width.operation = "MULTIPLY"
+    scale: bpy.types.NodeSocket = tree.nodes["Normal expansion"].inputs["Scale"]
+    base_width, = scale.links
+    tree.links.new(base_width.from_socket, width.inputs[0])
+    tree.links.new(mix.outputs["Result"], width.inputs[1])
+    tree.links.new(width.outputs[0], scale)
+    output: bpy.types.Node = tree.nodes["Inverted Hull"]
+    surface: bpy.types.NodeSocket = tree.nodes["Post-deformation hull expansion"].outputs[0]
+    if masks:
+        # A zero-width triangle can still occlude a coincident eye or mouth in Cycles.
+        zero: bpy.types.Node = _shader_node(tree, "ShaderNodeMath", "Zero expansion", (160, -260))
+        zero.operation = "COMPARE"
+        zero.inputs[1].default_value = 0.0
+        # Linear interpolation can leave sub-texel residue below a quarter of one UNORM8 step.
+        zero.inputs[2].default_value = 0.25 / 255.0
+        tree.links.new(mix.outputs["Result"], zero.inputs[0])
+        trim: bpy.types.Node = _shader_node(tree, "GeometryNodeDeleteGeometry", "Exclude unexpanded faces", (420, 300))
+        trim.domain = "FACE"
+        trim.mode = "ONLY_FACE"
+        tree.links.new(surface, trim.inputs["Geometry"])
+        tree.links.new(zero.outputs[0], trim.inputs["Selection"])
+        surface = trim.outputs["Geometry"]
+    if has_depth:
+        surface = _render_depth(tree, surface, separate.outputs["Y"])
+        output.location = (2580, 300)
+    tree.links.new(surface, output.inputs[0])
+    return tree
+
+
+def _remove_shell_shading(shell: bpy.types.Object) -> None:
+    """Keep deformation and visibility but avoid a second live raycast on an unlit hull."""
+    receiver: bpy.types.Modifier | None = shell.modifiers.get("EF Live HGRP Shadow Fields")
+    if (receiver is not None and receiver.type == "NODES" and receiver.node_group is not None
+            and receiver.node_group.get("shadow_attributes") == "ef_hgrp_shadow_r,ef_hgrp_shadow_g"):
+        receiver.driver_remove("show_viewport")
+        shell.modifiers.remove(receiver)
+    fill: bpy.types.Modifier | None = shell.modifiers.get("EF Fill Light Inputs")
+    if (fill is not None and fill.type == "NODES" and fill.node_group is not None
+            and fill.node_group.get("endfield_fill_fields")):
+        fill.driver_remove("show_viewport")
+        shell.modifiers.remove(fill)
+    if shell.animation_data is not None:
+        for curve in tuple(shell.animation_data.drivers):
+            if curve.data_path.startswith(('["ef_matrix_', '["ef_hgrp_light_', '["ef_sun_', '["ef_weather_', '["ef_lamp_',
+                                           '["ef_water_height_override_point_spot"]')):
+                shell.animation_data.drivers.remove(curve)
+
+
 def _mesh_outline_row(
     scene: bpy.types.Scene,
     mesh: bpy.types.Object,
@@ -614,6 +787,7 @@ def _mesh_outline_row(
     )
     source_width = max(widths)
     shell = mesh.copy()
+    _remove_shell_shading(shell)
     shell.data = mesh.data
     shell.name = "EF Outline Approx " + mesh.name
     for collection in mesh.users_collection:
@@ -636,9 +810,14 @@ def _mesh_outline_row(
         slot.link = "OBJECT"
         slot.material = transparent
     material_rows: list[dict[str, object]] = []
+    masks: dict[int, dict[str, object]] = {}
+    offsets: dict[int, float] = {}
     for row in configured:
         slot_index = int(cast(int, row["slot"]))
         config = cast(dict[str, object], row["source"])
+        offsets[slot_index] = 0.0 if config["source_offset_z"] is None else cast(float, config["source_offset_z"])
+        if config["mask_enabled"]:
+            masks[slot_index] = cast(dict[str, object], config["mask_texture"])
         outline_material = _outline_material(mesh.name, slot_index, config)
         shell.material_slots[slot_index].material = outline_material
         material_rows.append({
@@ -650,7 +829,7 @@ def _mesh_outline_row(
             "source_offset_z": config["source_offset_z"],
             "source_average_normal": config["source_average_normal"],
             "mask_enabled": config["mask_enabled"],
-            "mask_status": "source UV0/ST image sampled" if config["mask_enabled"] else "disabled in source",
+            "mask_status": "source UV0/ST red width and green render depth" if config["mask_enabled"] else "disabled in source",
             "alpha_test_enabled": config["alpha_test_enabled"],
             "alpha_threshold": config["alpha_threshold"],
             "alpha_clip_status": "host greater-than threshold approximation" if config["alpha_test_enabled"] else "disabled in source",
@@ -669,7 +848,9 @@ def _mesh_outline_row(
             ),
         })
     modifier = shell.modifiers.new("EF Source Outline Hull - APPROXIMATION", "NODES")
+    geometry_group = _outline_width_mask(geometry_group, masks, offsets, len(shell.material_slots))
     modifier.node_group = geometry_group
+    _bind_projection(modifier)
     source_width_socket = next(
         item for item in geometry_group.interface.items_tree
         if item.item_type == "SOCKET" and item.in_out == "INPUT" and item.name == "Source Outline Width"

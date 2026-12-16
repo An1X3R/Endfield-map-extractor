@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING, Callable, Mapping, cast
 import bpy
 import numpy as np
 
-from audit_character_materials import source_geometry_digest
+from audit_character_materials import source_geometry_digest, source_geometry_digest_with_modifiers
+from character_fill_fields import source_modifiers_without_lighting
 from character_special_vfx import attach_special_vfx, source_from_material, verify_special_vfx
 from patch_character_hgrp import source_keywords
 
@@ -238,6 +239,19 @@ def build_source_fur_shell(entry: Mapping[str, object], packet: SourcePacket,
     return result
 
 
+def _shell_digest(name: str) -> dict[str, str]:
+    """Keep skin and geometry in the shell record across late-bound lighting."""
+    return source_geometry_digest_with_modifiers((name,), source_modifiers_without_lighting)
+
+
+def reserve_fur_transparency(surface: bpy.types.Object, layers: int) -> int:
+    """Allow camera rays to cross both sides of each layer and reach the substrate."""
+    required: int = 2 * layers + 8
+    for scene in surface.users_scene:
+        scene.cycles.transparent_max_bounces = max(scene.cycles.transparent_max_bounces, required)
+    return required
+
+
 def activate_source_fur_shell(receipt: Mapping[str, object]) -> dict[str, object]:
     """Select the explicit shell representation while retaining original geometry and Curves."""
     if receipt.get('format') != 'EndfieldExpandedSourceFurShell/1' or receipt.get('status') != 'built':
@@ -246,10 +260,7 @@ def activate_source_fur_shell(receipt: Mapping[str, object]) -> dict[str, object
     if type(layers) is not int or layers < 1:
         raise ValueError(f'Source shell activation requires a positive layer count: {layers!r}')
     candidate = bpy.data.objects[_text(receipt.get('shell_mesh'), 'shell_mesh')]
-    # A camera ray can cross both sides of every layer before reaching the substrate.
-    transparent_bounces = 2 * layers + 8
-    for scene in candidate.users_scene:
-        scene.cycles.transparent_max_bounces = max(scene.cycles.transparent_max_bounces, transparent_bounces)
+    transparent_bounces = reserve_fur_transparency(candidate, layers)
     for key in ('source_mesh', 'curves'):
         obj = bpy.data.objects[_text(receipt.get(key), key)]
         obj.hide_render = True
@@ -257,8 +268,8 @@ def activate_source_fur_shell(receipt: Mapping[str, object]) -> dict[str, object
     candidate.hide_render = False
     candidate.hide_set(False)
     result = {**receipt, 'status': 'active', 'cycles_transparent_bounces_required': transparent_bounces,
-              'retained_source_digest': source_geometry_digest((_text(receipt.get('source_mesh'), 'source_mesh'),)),
-              'shell_geometry_digest': source_geometry_digest((candidate.name,))}
+              'retained_source_digest': _shell_digest(_text(receipt.get('source_mesh'), 'source_mesh')),
+              'shell_geometry_digest': _shell_digest(candidate.name)}
     candidate['source_fur_shell'] = json.dumps(result, sort_keys=True)
     return result
 
@@ -273,8 +284,8 @@ def verify_source_fur_shell(receipt: Mapping[str, object]) -> dict[str, object]:
     if (candidate.type != 'MESH' or candidate.hide_render or candidate.hide_get()
             or not source.hide_render or not curves.hide_render or candidate.parent != source.parent
             or json.loads(candidate['source_fur_shell']) != dict(receipt)
-            or source_geometry_digest((source.name,)) != receipt.get('retained_source_digest')
-            or source_geometry_digest((candidate.name,)) != receipt.get('shell_geometry_digest')):
+            or _shell_digest(source.name) != receipt.get('retained_source_digest')
+            or _shell_digest(candidate.name) != receipt.get('shell_geometry_digest')):
         raise AssertionError(f'Saved source shell visibility, parent or retained source changed: {candidate.name}')
     if hashlib.sha256(_positions(candidate.data).tobytes()).hexdigest() != receipt.get('shell_positions_sha256'):
         raise AssertionError(f'Saved source shell positions changed: {candidate.name}')
@@ -357,7 +368,7 @@ def verify_source_fur_shell(receipt: Mapping[str, object]) -> dict[str, object]:
 
 def verify_prepared_fur_shells(receipt: Mapping[str, object]) -> dict[str, object]:
     """Validate an explicit shell build against its unchanged prepared candidate set."""
-    from character_fur_curves_profile import read_fur_curves_preparation
+    from character_fur_curves_profile import candidate_mesh_identity, read_fur_curves_preparation
     if receipt.get('format') != 'EndfieldPreparedSourceFurShells/1' or receipt.get('status') != 'completed':
         raise ValueError('Prepared source shell build is not complete')
     reference = _object(receipt.get('preparation'), 'preparation')
@@ -368,8 +379,8 @@ def verify_prepared_fur_shells(receipt: Mapping[str, object]) -> dict[str, objec
             or len(entries) + len(skipped) != receipt.get('source_mesh_candidates')
             or len(entries) + len(skipped) != len(preparation.profiles)):
         raise AssertionError('Prepared source shell candidates differ from their saved preparation')
-    identities = [_identity(_object(entry, 'source entry').get('source_mesh_identity')) for entry in entries + skipped]
-    expected = {(profile.mesh_identity[0], int(profile.mesh_identity[1])) for profile in preparation.profiles}
+    identities: tuple[tuple[str, str], ...] = tuple(candidate_mesh_identity(row) for row in entries + skipped)
+    expected: set[tuple[str, str]] = {profile.mesh_identity for profile in preparation.profiles}
     if len(set(identities)) != len(identities) or set(identities) != expected:
         raise AssertionError('Prepared source shell mesh identities differ from the saved candidate set')
     checks = [verify_source_fur_shell(_object(entry, 'shell entry')) for entry in entries]

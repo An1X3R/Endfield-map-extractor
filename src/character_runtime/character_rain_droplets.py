@@ -110,20 +110,33 @@ def build_source_drop_hash_nodes(
     label: str,
 ) -> tuple[tuple[bpy.types.NodeSocket, bpy.types.NodeSocket], tuple[bpy.types.NodeSocket, bpy.types.NodeSocket]]:
     """Build both compiled cell hashes for consumers with their own drop radii."""
+    def scalar(op: str, a: bpy.types.NodeSocket | float, b: bpy.types.NodeSocket | float, tag: str) -> bpy.types.NodeSocket:
+        return _math(tree, op, a, b, tag)
+
+    return source_drop_hash_lanes(scalar, cell_x, cell_y, label)
+
+
+def source_drop_hash_lanes(
+    operation: Callable[[str, bpy.types.NodeSocket | float, bpy.types.NodeSocket | float, str], bpy.types.NodeSocket],
+    cell_x: bpy.types.NodeSocket,
+    cell_y: bpy.types.NodeSocket,
+    label: str,
+) -> tuple[tuple[bpy.types.NodeSocket, bpy.types.NodeSocket], tuple[bpy.types.NodeSocket, bpy.types.NodeSocket]]:
+    """Build both compiled cell hashes for scalar or parallel projections."""
     if not label.strip():
         raise ValueError("Drop hash node label must be nonempty")
 
-    def hashed(offset: float, suffix: str) -> Vector2:
-        qx = _math(tree, "FRACT", _math(tree, "MULTIPLY", _math(tree, "ADD", cell_x, offset, label + suffix + " cell x"), 123.339996337890625, label + suffix + " x scale"), 0.0, label + suffix + " x fract")
-        qy = _math(tree, "FRACT", _math(tree, "MULTIPLY", _math(tree, "ADD", cell_y, offset, label + suffix + " cell y"), 456.209991455078125, label + suffix + " y scale"), 0.0, label + suffix + " y fract")
-        dot_x = _math(tree, "MULTIPLY", qx, _math(tree, "ADD", qx, 34.345001220703125, label + suffix + " dot x term"), label + suffix + " dot x")
-        dot_y = _math(tree, "MULTIPLY", qy, _math(tree, "ADD", qy, 34.345001220703125, label + suffix + " dot y term"), label + suffix + " dot y")
-        dot_value = _math(tree, "ADD", dot_x, dot_y, label + suffix + " dot")
-        hx = _math(tree, "ADD", qx, dot_value, label + suffix + " hashed x")
-        hy = _math(tree, "ADD", qy, dot_value, label + suffix + " hashed y")
+    def hashed(offset: float, suffix: str) -> tuple[bpy.types.NodeSocket, bpy.types.NodeSocket]:
+        qx = operation("FRACT", operation("MULTIPLY", operation("ADD", cell_x, offset, label + suffix + " cell x"), 123.339996337890625, label + suffix + " x scale"), 0.0, label + suffix + " x fract")
+        qy = operation("FRACT", operation("MULTIPLY", operation("ADD", cell_y, offset, label + suffix + " cell y"), 456.209991455078125, label + suffix + " y scale"), 0.0, label + suffix + " y fract")
+        dot_x = operation("MULTIPLY", qx, operation("ADD", qx, 34.345001220703125, label + suffix + " dot x term"), label + suffix + " dot x")
+        dot_y = operation("MULTIPLY", qy, operation("ADD", qy, 34.345001220703125, label + suffix + " dot y term"), label + suffix + " dot y")
+        dot_value = operation("ADD", dot_x, dot_y, label + suffix + " dot")
+        hx = operation("ADD", qx, dot_value, label + suffix + " hashed x")
+        hy = operation("ADD", qy, dot_value, label + suffix + " hashed y")
         return (
-            _math(tree, "FRACT", _math(tree, "MULTIPLY", hx, hy, label + suffix + " random product"), 0.0, label + suffix + " random x"),
-            _math(tree, "FRACT", _math(tree, "ADD", hx, hy, label + suffix + " random sum"), 0.0, label + suffix + " random y"),
+            operation("FRACT", operation("MULTIPLY", hx, hy, label + suffix + " random product"), 0.0, label + suffix + " random x"),
+            operation("FRACT", operation("ADD", hx, hy, label + suffix + " random sum"), 0.0, label + suffix + " random y"),
         )
 
     return hashed(0.0, " primary"), hashed(114.51399993896484, " secondary")
@@ -234,7 +247,6 @@ def evaluate_standard_rain(inputs: StandardRainInputs) -> StandardRainResult:
         position = inputs.projection_position
         projection_normal = inputs.projection_normal
     position = tuple(value * inputs.global_tiling for value in position)
-    weights = _weights(projection_normal)
     wet = max(inputs.global_wetness, inputs.water_submersion)
     animated = not (inputs.rain_intensity <= 0.01 and wet >= 0.01)
     phase_base_first = 3.0 if animated else 1.0 - wet
@@ -301,9 +313,6 @@ def evaluate_standard_rain(inputs: StandardRainInputs) -> StandardRainResult:
 
 
 def _rain_alpha_response(inputs: StandardRainInputs, rain_effect: Color4) -> float:
-    nonmetal = tuple(channel * (1.0 - inputs.metallic) for channel in inputs.albedo)
-    luminance = sum(channel * weight for channel, weight in zip(nonmetal, (0.2126729041337967, 0.7151522040367126, 0.07217500358819962), strict=True))
-    dark = _smoothstep(0.3499999940395355, 0.10000000149011612, luminance)
     alpha = rain_effect[3]
     upper = 1.100000023841858 - alpha
     rain_input = min(1.0, max(0.0, (inputs.rain_intensity * (1.0 - inputs.metallic)) + (inputs.geometric_normal[1] * 0.2)))

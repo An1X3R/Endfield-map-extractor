@@ -62,6 +62,9 @@ def _weather_groups(tree: bpy.types.ShaderNodeTree) -> tuple[bpy.types.ShaderNod
 def filtered_weather_controls(source: bpy.types.ShaderNodeTree, options: FullWeatherOptions) -> bpy.types.ShaderNodeTree:
     """Copy selected native weather controls with an explicit dry export state."""
     tree = source.copy()
+    if source.get('ef_weather_packed'):
+        from character_live_uniforms import unpack_weather_copy
+        unpack_weather_copy(source, tree)
     tree.name = 'EF Compact Full Weather / ' + source.name
     tree.use_fake_user = False
     tree['endfield_simple_full_weather_controls'] = True
@@ -98,7 +101,10 @@ def bind_curve_weather(scene: bpy.types.Scene, replacements: dict[int, bpy.types
                 if item.type == 'GROUP' and item.node_tree is not None:
                     selected: bpy.types.ShaderNodeTree | None = replacements.get(item.node_tree.as_pointer())
                     if selected is not None:
+                        from character_weather_panel import WEATHER_CONTROLLER
                         item.node_tree = selected
+                        if WEATHER_CONTROLLER in slot.material:
+                            del slot.material[WEATHER_CONTROLLER]
 
 
 def _weather_source(surface: SimpleMaterialSurface) -> bpy.types.Node:

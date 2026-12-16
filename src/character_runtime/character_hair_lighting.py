@@ -10,6 +10,9 @@ from typing import Literal
 
 import bpy
 
+from character_node_graph import orient_backfaces, packed_tangent_rgb
+from character_npr_nodes import main_light_chroma
+
 
 @dataclass(frozen=True, slots=True)
 class HairLineMapBinding:
@@ -268,25 +271,21 @@ def _variant_specular_normal(tree: bpy.types.NodeTree, parameters: HairSpecularP
         if image.image.colorspace_settings.name != "Non-Color":
             raise ValueError(f"Hair SplitNormalMap must be Non-Color: {tree.name}")
         return _decode_specular_normal(tree, split, image.outputs["Alpha"], parameters.spec_bump_scale), image
+    bsdf: bpy.types.Node = _find_node(tree, "CharacterNPR_Hair shared Eevee / Cycles surface", "ShaderNodeBsdfPrincipled")
+    normal_input: bpy.types.NodeSocket = bsdf.inputs["Normal"]
     if not parameters.use_bump_map:
-        geometry = _node(tree, "ShaderNodeNewGeometry", "Hair source geometric normal - normal maps disabled")
-        return _normalize(tree, geometry.outputs["Normal"], "Normalize unmapped Hair source normal"), None
-    # The shared-normal compiled variant samples BumpMap, not SplitNormalMap RG.
-    from rebuild_character_materials import decode_normal
+        surface: bpy.types.NodeSocket = (normal_input.links[0].from_socket if normal_input.is_linked else
+            _node(tree, "ShaderNodeNewGeometry", "Hair source geometric normal - normal maps disabled").outputs["Normal"])
+        return _normalize(tree, surface, "Normalize unmapped Hair source normal"), None
     image = _find_image_node(tree, "_BumpMap")
     if image.image.colorspace_settings.name != "Non-Color":
         raise ValueError(f"Hair BumpMap must be Non-Color: {tree.name}")
-    bsdf = _find_node(tree, "CharacterNPR_Hair shared Eevee / Cycles surface", "ShaderNodeBsdfPrincipled")
-    if len(bsdf.inputs["Normal"].links) != 1:
+    if len(normal_input.links) != 1:
         raise ValueError(f"Expected one mapped baseline Hair normal: {tree.name}")
-    previous = bsdf.inputs["Normal"].links[0].from_socket
-    destinations = tuple(link.to_socket for link in previous.links)
-    entry = _find_node(tree, "Editable Source and Preview Parameters", "NodeGroupInput")
-    surface = decode_normal(tree, image, entry.outputs["Normal Strength"], True, "Hair source shared _BumpMap")
-    for destination in destinations:
-        tree.links.new(surface, destination)
-    normal = _normalize(tree, surface, "Normalize Hair shared diffuse/specular BumpMap normal")
-    tree["hair_shared_normal_source"] = "Compiled NORMALMAP without SPECULAR_NORMALMAP: BumpMap R*A/G; all prior normal consumers replaced."
+    # The material builder already chose BumpMap for this variant, including face orientation.
+    normal: bpy.types.NodeSocket = _normalize(tree, normal_input.links[0].from_socket,
+        "Normalize Hair shared diffuse/specular BumpMap normal")
+    tree["hair_shared_normal_source"] = "Compiled NORMALMAP without SPECULAR_NORMALMAP: shared BumpMap R*A/G."
     return normal, image
 
 
@@ -468,25 +467,16 @@ def _decode_specular_normal(
     alpha: bpy.types.NodeSocket,
     strength: float,
 ) -> bpy.types.NodeSocket:
-    x = _math(tree, "SUBTRACT", _math(tree, "MULTIPLY", split.outputs["Blue"], 2.0, "Hair split BA blue x2"), 1.0, "Hair split BA normal X")
-    y = _math(tree, "SUBTRACT", _math(tree, "MULTIPLY", alpha, 2.0, "Hair split BA alpha x2"), 1.0, "Hair split BA normal Y")
-    x = _math(tree, "MULTIPLY", x, strength, "Hair spec normal scale X")
-    y = _math(tree, "MULTIPLY", y, strength, "Hair spec normal scale Y")
-    x2 = _math(tree, "MULTIPLY", x, x, "Hair spec normal X squared")
-    y2 = _math(tree, "MULTIPLY", y, y, "Hair spec normal Y squared")
-    xy2 = _math(tree, "ADD", x2, y2, "Hair spec normal XY length squared")
-    z2 = _math(tree, "MAXIMUM", _math(tree, "SUBTRACT", 1.0, xy2, "Hair spec normal Z squared raw"), 0.0, "Hair spec normal Z squared clamp")
-    z = _math(tree, "SQRT", z2, 0.0, "Hair spec normal positive Z")
-    encoded = _node(tree, "ShaderNodeCombineColor", "Hair independent spec normal RGB encoding")
-    encoded.mode = "RGB"
-    for channel, value in (("Red", x), ("Green", y), ("Blue", z)):
-        tree.links.new(_math(tree, "ADD", _math(tree, "MULTIPLY", value, 0.5, "Hair spec normal half range"), 0.5, "Hair spec normal RGB encoding"), encoded.inputs[channel])
+    encoded = packed_tangent_rgb(tree, split.outputs["Blue"], alpha, strength, "Hair Specular Normal")
     normal_map = _node(tree, "ShaderNodeNormalMap", "Hair specular normal from SplitNormal BA")
     normal_map.space = "TANGENT"
     normal_map.uv_map = "UV0"
-    normal_map.inputs["Strength"].default_value = 1.0
-    tree.links.new(encoded.outputs["Color"], normal_map.inputs["Color"])
-    return _normalize(tree, normal_map.outputs["Normal"], "Normalize independent hair spec normal")
+    tree.links.new(encoded, normal_map.inputs["Color"])
+    # The split BA lobe uses the unflipped tangent basis even on two-sided cards.
+    normal: bpy.types.NodeSocket = normal_map.outputs["Normal"]
+    if _mapping(json.loads(tree["source_floats"]), "Hair source floats").get("_Cull") in (0.0, 1.0):
+        normal = orient_backfaces(tree, normal, 1.0)
+    return _normalize(tree, normal, "Normalize independent hair spec normal")
 
 
 def _shader_frame_axes(
@@ -923,7 +913,7 @@ def apply_hair_specular_branch(
         raise ValueError("Hair final Source Response is not independently fixed to the explicit value")
     for link in tuple(emission_input.links):
         hair_tree.links.remove(link)
-    hair_tree.links.new(addition.outputs[0], emission_input)
+    hair_tree.links.new(main_light_chroma(hair_tree, addition.outputs[0]), emission_input)
 
     hair_tree["hair_lighting_patch"] = "HGRP Hair source diffuse, split-normal BA, dual-strand response, and independent source response"
     hair_tree["hair_lighting_source"] = "Ruri reconstructed GLSL Endfield_Hair 2033-2165 plus current compiled Hair source variants; explicit host frame, not runtime capture"

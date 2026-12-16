@@ -118,7 +118,9 @@ def main() -> None:
             raise AssertionError(f"Outline copy does not preserve shared source geometry: {source.name}")
         if outline.parent != source.parent or _matrix(outline) != _matrix(source):
             raise AssertionError(f"Outline copy lost source parent or transform: {source.name}")
-        if tuple((modifier.name, modifier.type, modifier.show_viewport, modifier.show_render) for modifier in outline.modifiers[:-1]) != source_states[source.name]["modifiers"]:
+        retained = tuple((mod.name, mod.type, mod.show_viewport, mod.show_render) for mod in source.modifiers
+                         if mod.name not in {"EF Live HGRP Shadow Fields", "EF Fill Light Inputs"})
+        if tuple((mod.name, mod.type, mod.show_viewport, mod.show_render) for mod in outline.modifiers[:-1]) != retained:
             raise AssertionError(f"Outline copy did not retain source deformation modifiers: {source.name}")
         if not outline.modifiers or outline.modifiers[-1].type != "NODES":
             raise AssertionError(f"Outline hull is not the final geometry modifier: {source.name}")
@@ -126,6 +128,35 @@ def main() -> None:
         if group is None or group.get("outline_candidate_contract") != "EndfieldCharacterOutlineHull/1":
             raise AssertionError(f"Outline geometry group contract is missing: {source.name}")
         node_types = frozenset(node.type for node in group.nodes)
+        if "face_01" in source.name:
+            channels: bpy.types.Node = group.nodes["Width R 0"]
+            bias: bpy.types.Node = group.nodes["Depth G 0"]
+            if (bias.inputs[0].links[0].from_socket != channels.outputs["Green"]
+                    or abs(bias.inputs[1].default_value + 0.0236) > 1e-6):
+                raise AssertionError(f"Face ink depth must use the source green offset: {source.name}")
+            graph: bpy.types.Depsgraph = bpy.context.evaluated_depsgraph_get()
+            faces: int = len(outline.evaluated_get(graph).data.polygons)
+            if not 0 < faces < len(source.evaluated_get(graph).data.polygons):
+                raise AssertionError(f"Coincident face ink was not removed: {source.name}/{faces}")
+            camera_type: str = scene.camera.data.type
+            key: str = group.interface.items_tree["Orthographic Camera"].identifier
+            for projection in ("PERSP", "ORTHO"):
+                scene.camera.data.type = projection
+                bpy.context.view_layer.update()
+                if outline.evaluated_get(graph).modifiers[-1][key] != (projection == "ORTHO"):
+                    raise AssertionError(f"Outline projection did not track the camera: {source.name}/{projection}")
+            scene.camera.data.type = camera_type
+            bpy.context.view_layer.update()
+        if "hair_01" in source.name:
+            mask = group.nodes["Width R 0"]
+            width = group.nodes["Normal expansion"].inputs["Scale"]
+            if not mask.outputs["Red"].is_linked or mask.outputs["Green"].is_linked or not _has_upstream_node(group, width, mask):
+                raise AssertionError(f"Outline mask must feed expansion through red alone: {source.name}")
+            graph: bpy.types.Depsgraph = bpy.context.evaluated_depsgraph_get()
+            distances: tuple[float, ...] = tuple((a.co - b.co).length for a, b in zip(
+                source.evaluated_get(graph).data.vertices, outline.evaluated_get(graph).data.vertices, strict=True))
+            if min(distances) > 1e-6 or abs(max(distances) - float(row["host_width_m"])) > 1e-6:
+                raise AssertionError(f"Masked hair width range changed: {min(distances)}..{max(distances)}")
         if not {"INPUT_NORMAL", "SET_POSITION"}.issubset(node_types) or "FLIP_FACES" in node_types:
             raise AssertionError(f"Outline hull deformation graph is incomplete: {source.name}; nodes={sorted(node_types)}")
         if len(outline.material_slots) != len(source.material_slots):
@@ -168,13 +199,17 @@ def main() -> None:
         or cloth_parameters.get("saturation") != 1.5
     ):
         raise AssertionError(f"Si cloth outline color branch does not match compiled source settings: {cloth_parameters}")
-    hue = cloth_outline.node_tree.nodes.get("Source Brightness and Saturation (approximate)")
-    sampled_base_color = cloth_outline.node_tree.nodes.get("Source BaseMap × BaseColor")
-    if hue is None or sampled_base_color is None or abs(float(hue.inputs["Value"].default_value) - 0.35) > 1e-6 or abs(float(hue.inputs["Saturation"].default_value) - 1.5) > 1e-6:
-        raise AssertionError("Si cloth source brightness/saturation values are absent from the output graph")
-    color_links = tuple(hue.inputs["Color"].links)
-    if len(color_links) != 1 or color_links[0].from_node != sampled_base_color:
-        raise AssertionError("Si cloth brightness/saturation branch does not use the source albedo color")
+    brightness = cloth_outline.node_tree.nodes["Outline Brightness"]
+    luma = cloth_outline.node_tree.nodes["Linear Outline Luminance"]
+    saturation = cloth_outline.node_tree.nodes["Outline Saturation"]
+    sampled = cloth_outline.node_tree.nodes["Source BaseMap × BaseColor"]
+    if (brightness.operation != "SCALE" or abs(brightness.inputs["Scale"].default_value - 0.35) > 1e-6
+            or saturation.clamp_factor or saturation.clamp_result or saturation.inputs["Factor"].default_value != 1.5):
+        raise AssertionError("Si ink requires linear brightness and extrapolated saturation")
+    if (luma.operation != "DOT_PRODUCT" or brightness.inputs[0].links[0].from_node != sampled
+            or saturation.inputs["A"].links[0].from_node != luma
+            or saturation.inputs["B"].links[0].from_node != brightness):
+        raise AssertionError("Si ink must interpolate luminance and source albedo")
     disabled_sources = {
         "S_actor_jsspsi_cloth_03_lod0",
         "S_actor_jsspsi_cloth_07_lod0",

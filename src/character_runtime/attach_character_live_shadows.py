@@ -1,6 +1,7 @@
 """Bind source-selected shadow proxies and live Sun fields to HGRP consumers."""
 from __future__ import annotations
 
+from array import array
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -8,7 +9,7 @@ from pathlib import Path
 import bpy
 
 from character_live_shadow_nodes import (
-    CHARACTER_SHADOW_ATTRIBUTE, MAIN_SHADOW_ATTRIBUTE, build_sun_shadow_nodes,
+    CHARACTER_SHADOW_ATTRIBUTE, MAIN_SHADOW_ATTRIBUTE, RAY_INDEX, build_sun_shadow_nodes, compact_shadow_proxies,
 )
 from character_node_graph import node
 from patch_character_hgrp import by_label
@@ -75,6 +76,8 @@ def make_proxy_collection(objects: tuple[bpy.types.Object, ...], selection: Cast
         if any(m.type != 'ARMATURE' for m in source.modifiers):
             raise ValueError(f'Unsupported source proxy modifier: {identity}')
         clone = source.copy()
+        # Copy Transforms follows the source. Its shader drivers would target properties removed below.
+        clone.animation_data_clear()
         clone.name = 'EF Caster ' + source.name
         collection.objects.link(clone)
         for key in tuple(clone.keys()):
@@ -111,6 +114,21 @@ def bind_shadow_attributes(tree: bpy.types.ShaderNodeTree) -> int:
     return total
 
 
+def initialize_preview_visibility(mesh: bpy.types.Mesh) -> None:
+    """Keep receivers lit when viewport drivers suspend the raycast modifier."""
+    ones = array('f', [1.0]) * len(mesh.vertices)
+    for name in (MAIN_SHADOW_ATTRIBUTE, CHARACTER_SHADOW_ATTRIBUTE):
+        if name in mesh.attributes:
+            raise ValueError(f'Shadow visibility attribute already exists: {mesh.name}/{name}')
+        field = mesh.attributes.new(name, 'FLOAT', 'POINT')
+        field.data.foreach_set('value', ones)
+    if RAY_INDEX in mesh.attributes:
+        raise ValueError(f'Shadow ray attribute already exists: {mesh.name}/{RAY_INDEX}')
+    first: dict[tuple[float, float, float], int] = {}
+    owners: array = array('i', (first.setdefault(vertex.co.to_tuple(), vertex.index) for vertex in mesh.vertices))
+    mesh.attributes.new(RAY_INDEX, 'INT', 'POINT').data.foreach_set('value', owners)
+
+
 def attach_live_shadows(
     objects: tuple[bpy.types.Object, ...], sun: bpy.types.Object,
     main_collection: bpy.types.Collection, character_collection: bpy.types.Collection,
@@ -124,9 +142,12 @@ def attach_live_shadows(
         raise ValueError('No visible HGRP shadow receiver groups')
     for tree in groups:
         bind_shadow_attributes(tree)
+    compact_shadow_proxies(character_collection)
     kernel = build_sun_shadow_nodes('EF Live Sun Shadow Fields', sun, main_collection, character_collection,
                                     bias_meters, ray_length_meters, subdivision_level)
     receivers = tuple(o for o in visible if groups.intersection(source_groups(o)))
+    for mesh in {obj.data for obj in receivers}:
+        initialize_preview_visibility(mesh)
     for obj in receivers:
         if obj.matrix_world.determinant() == 0. or SHADOW_MODIFIER in obj.modifiers:
             raise ValueError(f'Invalid or already-attached receiver: {obj.name}')

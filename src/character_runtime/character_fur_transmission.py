@@ -1,4 +1,4 @@
-"""Attach source Fur transmission to the existing host NPR ramp, not native lighting."""
+"""Bind shell occlusion and transmission to the retained coverage layer."""
 from __future__ import annotations
 
 import json
@@ -14,6 +14,65 @@ if TYPE_CHECKING:
 
 
 SECTION = 'Approx Fur Transmission'
+FUR_AO_BLEND = 'Wet Fur shell occlusion'
+FUR_LIGHTING = 'endfield_plain_fur_lighting'
+
+
+def supports_fur_lighting(tree: bpy.types.ShaderNodeTree, keywords: frozenset[str]) -> bool:
+    """Match the plain normal-mapped ForwardLit families, excluding dye and VFX passes."""
+    required: frozenset[str] = frozenset(('_CHARACTER_FUR', '_NORMALMAP', '_DIFF_RAMP_ON'))
+    if not required <= keywords or 'source_fur_transmission' not in tree:
+        return False
+    features: frozenset[str] = keywords - required - {'_ALPHABLEND_ON', '_OUTLINE_MASK'}
+    if '_ALPHATEST_ON' in features:
+        if '_ALPHABLEND_ON' not in keywords or features != {'_ALPHATEST_ON', '_SPEC_RAMP_ON'}:
+            return False
+    elif not features or features - {'_METALLICSPECGLOSSMAP', '_SPEC_RAMP_ON'}:
+        return False
+    values: dict[str, float] = json.loads(tree['source_floats'])
+    return values.get('_AlphaPremultiply') == 0.0 and '_FurAO' in values
+
+
+def _fur_mix(tree: bpy.types.ShaderNodeTree, label: str) -> bpy.types.Node:
+    mix: bpy.types.Node = node(tree, 'ShaderNodeMix', label, SECTION)
+    mix.data_type = 'FLOAT'
+    mix.clamp_factor = False
+    return mix
+
+
+def fur_occlusion(tree: bpy.types.ShaderNodeTree, packed: bpy.types.NodeSocket | float) -> bpy.types.NodeSocket:
+    """Apply the tangent Z and shell depth term before multiplying packed AO."""
+    layer_id: str = json.loads(tree['source_fur_transmission'])['layer_node']
+    layer: bpy.types.NodeSocket = tree.nodes[layer_id].outputs['X']
+    values: dict[str, float] = json.loads(tree['source_floats'])
+    root: float = values['_FurAO']
+    if not isinstance(root, (int, float)) or isinstance(root, bool) or not math.isfinite(root):
+        raise ValueError(f'Invalid _FurAO: {tree.name}/{root!r}')
+    has_bump: bool = any(n.type == 'TEX_IMAGE' and n.get('source_slot') == '_BumpMap' for n in tree.nodes)
+    if has_bump:
+        z, = (n.outputs[0] for n in tree.nodes if n.label == 'Reconstruct positive Z')
+        twice: bpy.types.NodeSocket = math_node(tree, 'MULTIPLY', z, 2., 'Fur normal depth', SECTION)
+        twice.node.use_clamp = True
+        squared: bpy.types.NodeSocket = math_node(tree, 'MULTIPLY', twice, twice, 'Fur normal depth squared', SECTION)
+        base: bpy.types.NodeSocket | float = math_node(tree, 'MULTIPLY', root, squared, 'Root occlusion', SECTION)
+    else:
+        # The null normal map is a flat tangent normal with Z = 1.
+        base = root
+    depth: bpy.types.Node = _fur_mix(tree, 'Fur root to tip occlusion')
+    tree.links.new(layer, depth.inputs['Factor'])
+    if isinstance(base, bpy.types.NodeSocket):
+        tree.links.new(base, depth.inputs['A'])
+    else:
+        depth.inputs['A'].default_value = base
+    depth.inputs['B'].default_value = 1.
+    dry: bpy.types.NodeSocket = depth.outputs['Result']
+    lifted: bpy.types.NodeSocket = math_node(tree, 'MAXIMUM', dry, .88, 'Wet Fur AO minimum', SECTION)
+    wet: bpy.types.Node = _fur_mix(tree, FUR_AO_BLEND)
+    wet.inputs['Factor'].default_value = 0.
+    tree.links.new(dry, wet.inputs['A'])
+    tree.links.new(lifted, wet.inputs['B'])
+    tree[FUR_LIGHTING] = True
+    return math_node(tree, 'MULTIPLY', packed, wet.outputs['Result'], 'Fur shell times packed AO', SECTION)
 
 
 def _upstream(socket: bpy.types.NodeSocket) -> set[bpy.types.Node]:
@@ -27,22 +86,17 @@ def _upstream(socket: bpy.types.NodeSocket) -> set[bpy.types.Node]:
     return seen
 
 
-def _vector(tree: bpy.types.NodeTree, operation: str, first: bpy.types.NodeSocket,
-            second: bpy.types.NodeSocket, label: str) -> bpy.types.NodeSocket:
-    result = node(tree, 'ShaderNodeVectorMath', label, SECTION)
-    result.operation = operation
-    tree.links.new(first, result.inputs[0])
-    tree.links.new(second, result.inputs[1])
-    return result.outputs['Value'] if operation == 'DOT_PRODUCT' else result.outputs[0]
-
-
-def _planar(tree: bpy.types.NodeTree, vector: bpy.types.NodeSocket, label: str) -> bpy.types.NodeSocket:
-    split = node(tree, 'ShaderNodeSeparateXYZ', label + ' components', SECTION)
-    tree.links.new(vector, split.inputs[0])
-    horizontal = node(tree, 'ShaderNodeCombineXYZ', label + ' in host horizontal XY', SECTION)
-    for axis in ('X', 'Y'):
-        tree.links.new(split.outputs[axis], horizontal.inputs[axis])
-    return _vector(tree, 'NORMALIZE', horizontal.outputs[0], horizontal.outputs[0], label + ' normalized')
+def fur_transmission_input(tree: bpy.types.ShaderNodeTree) -> bpy.types.NodeSocket | None:
+    """Return the dry TT input of a source shell. Physical Curves use a separate BSDF."""
+    if 'source_fur_transmission' not in tree:
+        return None
+    record: object = json.loads(tree['source_fur_transmission'])
+    if not isinstance(record, dict) or not isinstance(record.get('intensity_node'), str):
+        raise ValueError(f'Expected a wettable Fur transmission record: {tree.name}')
+    mix: bpy.types.Node = tree.nodes[record['intensity_node']]
+    if mix.type != 'MIX' or mix.data_type != 'FLOAT':
+        raise ValueError(f'Expected a scalar Fur transmission blend: {tree.name}/{mix.name}')
+    return mix.inputs['A']
 
 
 def _consumers(tree: bpy.types.ShaderNodeTree, record: Mapping[str, object]) -> tuple[bpy.types.NodeSocket, ...]:
@@ -114,24 +168,28 @@ def attach_fur_transmission(tree: bpy.types.ShaderNodeTree, source: MaterialSour
                  and item.operation == 'DOT_PRODUCT' and item.label == 'Artist N dot L')
     if original not in _upstream(output.inputs['Shader']) or len(original.inputs[1].links) != 1:
         raise ValueError(f'Fur transmission requires the active complete host NPR lighting: {tree.name}')
-    direction = original.inputs[1].links[0].from_socket
+    direction: bpy.types.Node = original.inputs[1].links[0].from_node
+    lighting: bpy.types.Node = direction.inputs[0].links[0].from_node
     destinations = tuple(link.to_socket for link in original.outputs['Value'].links)
     if not destinations:
         raise ValueError(f'Fur transmission cannot find ordinary NdotL consumers: {tree.name}')
-    camera = node(tree, 'ShaderNodeVectorTransform', 'Host camera backward axis in world space', SECTION)
-    camera.vector_type = 'VECTOR'
-    camera.convert_from = 'CAMERA'
-    camera.convert_to = 'WORLD'
-    camera.inputs[0].default_value = (0.0, 0.0, 1.0)
-    dot = _vector(tree, 'DOT_PRODUCT', _planar(tree, camera.outputs[0], 'Camera backward'),
-                  _planar(tree, direction, 'Artist light'), 'Host horizontal camera-light dot')
-    facing = math_node(tree, 'MULTIPLY', dot, -1.0, 'Toward-light camera facing', SECTION)
-    facing = math_node(tree, 'MINIMUM', math_node(tree, 'MAXIMUM', facing, 0.0, 'Camera facing low clamp', SECTION), 1.0, 'Camera facing saturation', SECTION)
-    inverse = math_node(tree, 'MULTIPLY', math_node(tree, 'SUBTRACT', 1.0, red.outputs['Red'], 'One minus actual Fur sample', SECTION), 1.4286, 'Source Fur inverse scale', SECTION)
-    inverse = math_node(tree, 'MINIMUM', math_node(tree, 'MAXIMUM', inverse, 0.0, 'Fur inverse low clamp', SECTION), 1.0, 'Fur inverse saturation', SECTION)
-    smooth = math_node(tree, 'MULTIPLY', math_node(tree, 'MULTIPLY', inverse, inverse, 'Fur inverse squared', SECTION), math_node(tree, 'SUBTRACT', 3.0, math_node(tree, 'MULTIPLY', inverse, 2.0, 'Fur inverse doubled', SECTION), 'Fur inverse smooth factor', SECTION), 'Smooth Fur inverse', SECTION)
-    transmission = math_node(tree, 'MULTIPLY', math_node(tree, 'MULTIPLY', smooth, facing, 'Camera-facing Fur transmission', SECTION), values['_FurNoise'] * (1.15 - values['_FurTTIntensity']), 'Source Fur transmission scale', SECTION)
-    transmission = math_node(tree, 'ADD', transmission, values['_FurTTIntensity'], 'Source Fur transmission intensity', SECTION)
+    facing: bpy.types.NodeSocket = lighting.outputs['Backlight Facing']
+    # smoothstep(0, 0.7, 1 - red), with reversed output endpoints.
+    smooth: bpy.types.Node = node(tree, 'ShaderNodeMapRange', 'Smooth Fur inverse', SECTION)
+    smooth.interpolation_type = 'SMOOTHSTEP'
+    smooth.clamp = True
+    smooth.inputs['From Min'].default_value = 0.3
+    smooth.inputs['From Max'].default_value = 1.0
+    smooth.inputs['To Min'].default_value = 1.0
+    smooth.inputs['To Max'].default_value = 0.0
+    tree.links.new(red.outputs['Red'], smooth.inputs['Value'])
+    weight: bpy.types.NodeSocket = math_node(tree, 'MULTIPLY', facing, values['_FurNoise'], 'Source Fur noise weight', SECTION)
+    factor: bpy.types.NodeSocket = math_node(tree, 'MULTIPLY', weight, smooth.outputs['Result'], 'Camera-facing Fur transmission', SECTION)
+    mix: bpy.types.Node = _fur_mix(tree, 'Source Fur transmission intensity')
+    mix.inputs['A'].default_value = values['_FurTTIntensity']
+    mix.inputs['B'].default_value = 1.15
+    tree.links.new(factor, mix.inputs['Factor'])
+    transmission: bpy.types.NodeSocket = mix.outputs['Result']
     modified = math_node(tree, 'ADD', original.outputs['Value'], math_node(tree, 'MULTIPLY', transmission, layer.outputs['X'], 'Source layer-scaled transmission', SECTION), 'Transmitted Fur NdotL', SECTION)
     modified = math_node(tree, 'MINIMUM', math_node(tree, 'MAXIMUM', modified, -1.0, 'Fur NdotL lower clamp', SECTION), 1.0, 'Fur NdotL upper clamp', SECTION)
     record: dict[str, object] = {
@@ -140,7 +198,7 @@ def attach_fur_transmission(tree: bpy.types.ShaderNodeTree, source: MaterialSour
         'original_node': original.name, 'modified_node': modified.node.name,
         'consumers': [{'node': item.node.name, 'input': list(item.node.inputs).index(item)} for item in destinations],
         'fur_sample_node': sample.name, 'fur_sample_sha256': sample['source_sha256'],
-        'red_node': red.name, 'layer_node': layer.name, 'camera_node': camera.name,
+        'red_node': red.name, 'layer_node': layer.name, 'lighting_node': lighting.name, 'intensity_node': mix.name,
         'native_shader_semantics_verified': False,
         'scope': 'Generated Fur transmission arithmetic on the active coverage FurMap red sample and UV1.x. Host horizontal XY camera/light facing substitutes unbound game globals. Original NdotL, complete ramp, BRDF, source colors, coverage and emission remain retained.',
     }

@@ -10,11 +10,13 @@ from typing import TypedDict, cast
 from uuid import uuid4
 
 import bpy
+from idprop.types import IDPropertyArray
 
 
 FORMAT = 'EndfieldShaderUniforms/1'
 MARKER = 'endfield_shader_uniform'
 INPUT_MARKER = 'endfield_shader_matrix_input'
+COLUMN_PREFIX: str = 'ef_matrix_col_'
 SCENE_PATHS = {
     'fps': ('render.fps',), 'fps_base': ('render.fps_base',),
     'frame_start': ('frame_start',), 'rx': ('render.resolution_x',),
@@ -191,7 +193,7 @@ def _receipt(tree: bpy.types.NodeTree, node: bpy.types.Node) -> UniformEntry:
 
 
 def _matrix_path(name: str, path: str) -> bool:
-    # Keep explicit hair-frame constants until real-character render parity is established.
+    # Only explicit basis and origin inputs participate in the shared column contract.
     match = re.fullmatch(r'matrix_world\[([0-3])\]\[([0-2])\]', path)
     return match is not None and (
         (name == 'origin_component' and match[1] == '3')
@@ -219,7 +221,12 @@ def _matrix_plan(tree: bpy.types.NodeTree, curve: bpy.types.FCurve) -> MatrixInp
         raise ValueError(f'Matrix uniform source is not finite: {tree.name}/{target.data_path}')
     return {'tree': tree, 'socket': sockets[0], 'curve': curve, 'target': target.id,
             'variable': variable.name, 'source_path': target.data_path,
-            'key': 'ef_matrix_' + uuid4().hex[:20]}
+            'key': COLUMN_PREFIX + uuid4().hex[:20]}
+
+
+def _matrix_channel(key: str, path: str) -> int:
+    """Older scalar attributes always used X. New exports share one RGB vector per column."""
+    return int(path[-2]) if key.startswith(COLUMN_PREFIX) else 0
 
 
 def _matrix_receipt(tree: bpy.types.NodeTree, node: bpy.types.Node) -> UniformEntry:
@@ -252,7 +259,7 @@ def _matrix_receipt(tree: bpy.types.NodeTree, node: bpy.types.Node) -> UniformEn
     socket = tree.path_resolve(entry['path'].removesuffix('.default_value'))
     if (not isinstance(socket, bpy.types.NodeSocket) or socket.node.bl_idname != 'ShaderNodeCombineXYZ'
             or socket.is_output or socket.node.name != entry['node'] or len(socket.links) != 1
-            or socket.links[0].from_socket != result.outputs['X']):
+            or socket.links[0].from_socket != result.outputs[_matrix_channel(variable['key'], variable['path'])]):
         raise ValueError(f'Matrix uniform input binding changed: {tree.name}/{entry["path"]}')
     if tree.animation_data and any(curve.data_path == entry['path'] for curve in tree.animation_data.drivers):
         raise ValueError(f'Matrix uniform still has a shader driver: {tree.name}/{entry["path"]}')
@@ -261,16 +268,23 @@ def _matrix_receipt(tree: bpy.types.NodeTree, node: bpy.types.Node) -> UniformEn
 
 def _matrix_receiver_target(owner: bpy.types.Object, variable: UniformVariable) -> bpy.types.Object:
     key = variable['key']
-    if key not in owner or type(owner[key]) not in (int, float) or not math.isfinite(float(owner[key])):
-        raise ValueError(f'Matrix uniform receiver scalar is invalid: {owner.name}/{key}')
+    channel: int = _matrix_channel(key, variable['path'])
+    value: object = owner.get(key)
+    if key.startswith(COLUMN_PREFIX):
+        if not isinstance(value, IDPropertyArray) or len(value) != 3:
+            raise ValueError(f'Matrix column must contain three values: {owner.name}/{key}')
+        value = value[channel]
+    if type(value) not in (int, float) or not math.isfinite(float(value)):
+        raise ValueError(f'Matrix uniform component is invalid: {owner.name}/{key}/{channel}')
     path = '[' + json.dumps(key) + ']'
-    curves = tuple(curve for curve in owner.animation_data.drivers if curve.data_path == path) if owner.animation_data else ()
+    curves = tuple(curve for curve in owner.animation_data.drivers
+                   if curve.data_path == path and curve.array_index == channel) if owner.animation_data else ()
     if len(curves) != 1:
         raise ValueError(f'Matrix uniform receiver driver is missing or ambiguous: {owner.name}/{key}')
     curve = curves[0]
     driver = curve.driver
     if (driver.type != 'SCRIPTED' or driver.expression != variable['name'] or driver.use_self
-            or curve.mute or curve.array_index != 0 or not _identity_modifiers(curve)
+            or curve.mute or not _identity_modifiers(curve)
             or len(driver.variables) != 1):
         raise ValueError(f'Matrix uniform receiver expression changed: {owner.name}/{key}')
     source = driver.variables[0]
@@ -301,8 +315,18 @@ def _bind_matrix_receiver(owner: bpy.types.Object, variable: UniformVariable,
                           target: bpy.types.Object) -> None:
     """Keep matrix RNA evaluation outside shader trees without caching animated values."""
     key = variable['key']
-    owner[key] = float(target.path_resolve(variable['path']))
-    driver = owner.driver_add('[' + json.dumps(key) + ']').driver
+    path: str = '[' + json.dumps(key) + ']'
+    value: float = float(target.path_resolve(variable['path']))
+    driver: bpy.types.Driver
+    if key.startswith(COLUMN_PREFIX):
+        channel: int = _matrix_channel(key, variable['path'])
+        if key not in owner:
+            owner[key] = [0.0, 0.0, 0.0]
+        owner[key][channel] = value
+        driver = owner.driver_add(path, channel).driver
+    else:
+        owner[key] = value
+        driver = owner.driver_add(path).driver
     driver.type = 'SCRIPTED'
     driver.expression = variable['name']
     source = driver.variables.new()
@@ -498,6 +522,7 @@ def migrate_shader_uniforms(materials: Sequence[bpy.types.Material],
     owners = _consumer_trees(materials, objects, scene)
     plans: list[UniformPlan] = []
     matrix_plans: list[MatrixInputPlan] = []
+    column_keys: dict[tuple[int, str], str] = {}
     entries: list[UniformEntry] = []
     skipped: list[SkippedDriver] = []
     bindings: list[tuple[bpy.types.Object, str, bpy.types.Object]] = []
@@ -527,6 +552,8 @@ def migrate_shader_uniforms(materials: Sequence[bpy.types.Material],
                     raise ValueError(f'Matrix uniform tree is not editable: {tree.name}')
                 if not consumers:
                     raise ValueError(f'Matrix uniform has no renderer consumers: {tree.name}')
+                column: tuple[int, str] = (matrix_plan['target'].as_pointer(), matrix_plan['source_path'][:-3])
+                matrix_plan = {**matrix_plan, 'key': column_keys.setdefault(column, matrix_plan['key'])}
                 matrix_plans.append(matrix_plan)
                 variable: UniformVariable = {'name': matrix_plan['variable'], 'path': matrix_plan['source_path'],
                                              'kind': 'RECEIVER_MATRIX', 'key': matrix_plan['key']}
@@ -562,10 +589,12 @@ def migrate_shader_uniforms(materials: Sequence[bpy.types.Material],
         if key not in owner:
             owner[key] = target
             bound += 1
-    for owner, variable, target in matrix_bindings:
-        if variable['key'] not in owner:
-            _bind_matrix_receiver(owner, variable, target)
-            bound += 1
+    pending_components: dict[tuple[int, str, int], tuple[bpy.types.Object, UniformVariable, bpy.types.Object]] = {
+        (owner.as_pointer(), variable['key'], _matrix_channel(variable['key'], variable['path'])): (owner, variable, target)
+        for owner, variable, target in matrix_bindings if variable['key'] not in owner}
+    for owner, variable, target in pending_components.values():
+        _bind_matrix_receiver(owner, variable, target)
+        bound += 1
     for matrix_plan in matrix_plans:
         tree, socket, curve = matrix_plan['tree'], matrix_plan['socket'], matrix_plan['curve']
         attr = tree.nodes.new('ShaderNodeAttribute')
@@ -574,10 +603,11 @@ def migrate_shader_uniforms(materials: Sequence[bpy.types.Material],
         attr.attribute_name = matrix_plan['key']
         attr.location = (socket.node.location.x - 520., socket.node.location.y)
         component = tree.nodes.new('ShaderNodeSeparateXYZ')
-        component.label = 'Exact matrix scalar / X'
+        channel = _matrix_channel(matrix_plan['key'], matrix_plan['source_path'])
+        component.label = 'Exact matrix scalar / ' + 'XYZ'[channel]
         component.location = (socket.node.location.x - 260., socket.node.location.y)
         tree.links.new(attr.outputs['Vector'], component.inputs[0])
-        tree.links.new(component.outputs['X'], socket)
+        tree.links.new(component.outputs[channel], socket)
         entry: UniformEntry = {'tree': tree.name, 'node': socket.node.name, 'path': curve.data_path,
             'expression': curve.driver.expression, 'result_node': component.name,
             'variables': [{'name': matrix_plan['variable'], 'path': matrix_plan['source_path'],

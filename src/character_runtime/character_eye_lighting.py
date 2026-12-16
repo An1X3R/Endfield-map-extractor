@@ -7,9 +7,9 @@ from typing import Callable
 
 import bpy
 
-from character_hgrp_diffuse import build_hgrp_diffuse
-from character_npr_nodes import luminance, shadow_color
-from character_node_graph import color_mix, input_socket, math_node as _math_node, node
+from character_additional_light_state import bind_punctual_state
+from character_npr_nodes import luminance, main_light_chroma, shadow_color
+from character_node_graph import INVERSE_VIEW_Z, color_mix, input_socket, math_node as _math_node, node
 
 TANGENT_SIGN_ATTRIBUTE = "EF_HGRP_EYE_TANGENT_SIGN"
 EYE_SOURCE_SHADER = "HGRP/CharacterNPR_Eye"
@@ -308,14 +308,14 @@ def _build_source_eye_diffuse(
     else:
         if ramp_texture is not None or view_ramp_alpha is not None:
             raise ValueError(f"Disabled Eye diffuse ramp unexpectedly has a source texture binding: {tree.name}")
-        procedural_ramp = _smoothstep(tree, ramp_signed, 0.25, 1.0, "Ruri reference procedural Eye diffuse ramp")
-        ramp_color = _combine_color(tree, procedural_ramp, "Ruri reference procedural Eye ramp color")
+        procedural_ramp = _smoothstep(tree, ramp_signed, -0.5, 0.5, "Source procedural Eye diffuse ramp")
+        ramp_color = _combine_color(tree, procedural_ramp, "Source procedural Eye ramp color")
         ramp_alpha = procedural_ramp
         camera_dot = node(tree, "ShaderNodeVectorMath", "Ruri reference Eye normal dot camera forward", "Source Eye Diffuse Ramp")
         camera_dot.operation = "DOT_PRODUCT"
         tree.links.new(light_normal, camera_dot.inputs[0])
         tree.links.new(camera_forward, camera_dot.inputs[1])
-        selected_view_ramp_alpha = _smoothstep(tree, camera_dot.outputs["Value"], 0.25, 1.0, "Ruri reference procedural Eye view ramp alpha")
+        selected_view_ramp_alpha = _smoothstep(tree, camera_dot.outputs["Value"], -0.5, 0.5, "Source procedural Eye view ramp alpha")
     min_ramp_alpha = _math(tree, "MINIMUM", ramp_alpha, 1.0, "Source minimum ramp alpha")
 
     half_min = 6.103515625e-5
@@ -323,8 +323,9 @@ def _build_source_eye_diffuse(
     tree.links.new(light_normal, normal_components.inputs["Vector"])
     flat_normal = node(tree, "ShaderNodeCombineXYZ", "Source flat Eye light normal", "Source Eye ComputeNPRDiffuse")
     tree.links.new(normal_components.outputs["X"], flat_normal.inputs["X"])
-    tree.links.new(normal_components.outputs["Z"], flat_normal.inputs["Z"])
-    flat_normal.inputs["Y"].default_value = half_min
+    # CP6 is evaluated in world space. Blender's vertical axis is Z.
+    tree.links.new(normal_components.outputs["Y"], flat_normal.inputs["Y"])
+    flat_normal.inputs["Z"].default_value = half_min
     flat_light_normal = _vector_node(tree, "NORMALIZE", flat_normal.outputs["Vector"], None, "Normalize source flat Eye light normal").outputs["Vector"]
 
     native = node(tree, "ShaderNodeGroup", "Verified Eye ComputeNPRDiffuse", "Source Eye ComputeNPRDiffuse")
@@ -399,7 +400,7 @@ def _build_source_eye_diffuse(
         "Source Eye ComputeNPRDiffuse",
     )
     dark_endpoint = highlighted_diffuse if parameters.use_eye_highlight == 1.0 else saturated_diffuse
-    npr_dark = color_mix(tree, "MIX", view_ramp_alpha, scaled_shadow, dark_endpoint, "Source Eye NPR dark branch", "Source Eye ComputeNPRDiffuse")
+    npr_dark = color_mix(tree, "MIX", selected_view_ramp_alpha, scaled_shadow, dark_endpoint, "Source Eye NPR dark branch", "Source Eye ComputeNPRDiffuse")
     npr_diffuse = color_mix(tree, "MIX", eye_shadow, npr_dark, native.outputs["NPR Color"], "Source Eye shadow selects NPR diffuse", "Source Eye ComputeNPRDiffuse")
     alpha_premultiply = _math(
         tree,
@@ -499,11 +500,56 @@ def _build_matcap_geometry(
     return light_n, matcap_full, parallax_uv, matcap_uv
 
 
+EyeLights = tuple[bpy.types.ShaderNodeTree, tuple[bpy.types.ShaderNodeTree, ...]]
+
+
+def _eye_fill(
+    tree: bpy.types.ShaderNodeTree,
+    lights: EyeLights,
+    position: bpy.types.NodeSocket,
+    normal: bpy.types.NodeSocket,
+    shadow: bpy.types.NodeSocket,
+    diffuse: bpy.types.NodeSocket,
+    premultiply: bpy.types.NodeSocket,
+) -> bpy.types.NodeSocket:
+    """Apply plain light records to the shaded iris without GGX, Matcap or repeated highlights."""
+    kernel, states = lights
+    section: str = "Eye Additional Mode0"
+    scale: bpy.types.NodeSocket = _lerp(tree, .5, .75, shadow, "Eye radiance normalization scale")
+    total: bpy.types.NodeSocket | None = None
+    for state in states:
+        label: str = state["bound_light"]
+        light: bpy.types.Node = node(tree, "ShaderNodeGroup", "Live additional Eye state " + label, section)
+        light.node_tree = state
+        response: bpy.types.Node = node(tree, "ShaderNodeGroup", "Eye mode0 " + label, section)
+        response.node_tree = kernel
+        bind_punctual_state(tree, light, response)
+        tree.links.new(position, response.inputs["Position"])
+        tree.links.new(normal, response.inputs["Wrap Normal"])
+        tree.links.new(scale, response.inputs["Global Normalize Scale"])
+        response.inputs["Color Normalize"].default_value = 1.
+        response.inputs["Falloff Exponent"].default_value = 2.
+        response.inputs["Wrap"].default_value = 0.
+        for socket in response.inputs:
+            socket.hide = not socket.is_linked and socket.name not in {"Color Normalize", "Falloff Exponent", "Wrap"}
+        gate: bpy.types.NodeSocket = _math_node(tree, "GREATER_THAN", response.outputs["Attenuation"], .0001,
+                                               "Eye light cutoff " + label, section)
+        incoming: bpy.types.NodeSocket = color_mix(tree, "MULTIPLY", 1., response.outputs["Wrapped Radiance"],
+                                                   gate, "Eye light radiance " + label, section)
+        total = incoming if total is None else color_mix(tree, "ADD", 1., total, incoming, "Sum Eye lights", section)
+    if total is None:
+        raise ValueError(f"Eye lighting requires at least one light record: {tree.name}")
+    tinted: bpy.types.NodeSocket = color_mix(tree, "MULTIPLY", 1., total, diffuse, "Eye mode0 NPR diffuse", section)
+    tree["eye_additional_lights_connected"] = len(states)
+    return color_mix(tree, "MULTIPLY", 1., tinted, premultiply, "Eye premultiplied additional diffuse", section)
+
+
 def build_eye_matcap_branch(
     tree: bpy.types.ShaderNodeTree,
     layout: Callable[[bpy.types.NodeTree], None],
     shared_state_group: bpy.types.ShaderNodeTree,
     diffuse_group: bpy.types.ShaderNodeTree,
+    additional_lights: EyeLights | None,
 ) -> dict[str, str]:
     """Connect source UV parallax, view-space Matcap sampling, and eye highlight terms."""
     parameters = source_parameters(tree)
@@ -567,8 +613,6 @@ def build_eye_matcap_branch(
     eye_base_alpha = _math(tree, "MULTIPLY", base_texture.outputs["Alpha"], parameters.base_color_alpha, "Source eye BaseMap alpha times BaseColor alpha")
     base_albedo = _exact_node(tree, "MIX_RGB", "Source base sample times BaseColor")
     artist_state = _exact_node(tree, "GROUP", "Artist global state - not game constants")
-    if parameters.use_eye_highlight == 1.0 and artist_state.outputs.get("Direct Intensity") is None:
-        raise ValueError(f"Artist preview state has no direct-intensity output: {tree.name}")
     if len(base_albedo.outputs[0].links) == 0:
         raise ValueError(f"Source eye albedo is disconnected: {tree.name}")
 
@@ -586,7 +630,6 @@ def build_eye_matcap_branch(
     dist_sq = _math(tree, "ADD", _math(tree, "MULTIPLY", centered[0], centered[0], "Eye UV X squared"), _math(tree, "MULTIPLY", centered[1], centered[1], "Eye UV Y squared"), "Eye UV radius squared")
     inside = _math(tree, "LESS_THAN", dist_sq, 0.25, "Source iris inside mask")
     iris_mask = _math(tree, "SUBTRACT", 1.0, inside, "Source eye-white mask")
-    inside_mask = inside
 
     white = (1.0, 1.0, 1.0, 1.0)
     if parameters.use_eye_highlight == 1.0:
@@ -627,7 +670,7 @@ def build_eye_matcap_branch(
     camera_axis.vector_type = "VECTOR"
     camera_axis.convert_from = "CAMERA"
     camera_axis.convert_to = "WORLD"
-    camera_axis.inputs["Vector"].default_value = (0.0, 0.0, 1.0)
+    camera_axis.inputs["Vector"].default_value = INVERSE_VIEW_Z
     camera_forward = _vector_node(tree, "NORMALIZE", camera_axis.outputs["Vector"], None, "Normalize fixed camera-forward world axis").outputs["Vector"]
     view_ramp_alpha: bpy.types.NodeSocket | None = None
     if parameters.use_diff_ramp == 1.0:
@@ -708,8 +751,8 @@ def build_eye_matcap_branch(
         scattering_direct = color_mix(tree, "MULTIPLY", 1.0, scattering_color.outputs[0], _combine_color(tree, scattering_strength, "Source CP13 scattering color scale"), "Source CP13 scattering direct", "Source Eye Highlight")
         eye_direct_unpremultiplied = color_mix(tree, "ADD", 1.0, color_mix(tree, "ADD", 1.0, direct_base, highlight_direct, "Source eye direct base plus highlight", "Source Eye Highlight"), scattering_direct, "Source eye direct sum", "Source Eye Highlight")
         eye_direct = color_mix(tree, "MULTIPLY", 1.0, eye_direct_unpremultiplied, alpha_premultiply, "Source Eye direct premultiplied alpha", "Source Eye Highlight")
-        direct_intensity = color_mix(tree, "MULTIPLY", 1.0, eye_direct, artist_state.outputs["Direct Intensity"], "Artist direct-light proxy for source eye direct", "Source Eye Highlight")
-        eye_direct_gated = color_mix(tree, "MULTIPLY", 1.0, direct_intensity, _combine_color(tree, source_input.outputs["Eye Highlight Enabled"], "Source eye direct enable color"), "Source EYE_HIGHLIGHT direct gate", "Source Eye Highlight")
+        # CP13 terms are added after main-light grading and do not use Sun energy.
+        eye_direct_gated = color_mix(tree, "MULTIPLY", 1.0, eye_direct, _combine_color(tree, source_input.outputs["Eye Highlight Enabled"], "Source eye direct enable color"), "Source EYE_HIGHLIGHT direct gate", "Source Eye Highlight")
     else:
         disabled_highlight = node(tree, "ShaderNodeRGB", "Source EyeHighlight disabled zero contribution", "Source Eye Highlight")
         disabled_highlight.outputs[0].default_value = (0.0, 0.0, 0.0, 0.0)
@@ -717,26 +760,18 @@ def build_eye_matcap_branch(
     npr_full = color_mix(tree, "MULTIPLY", 1.0, npr_diffuse, full_diffuse, "Source Eye NPR color times full diffuse", "Source Eye ComputeNPRDiffuse")
     npr_premultiplied = color_mix(tree, "MULTIPLY", 1.0, npr_full, alpha_premultiply, "Source Eye NPR premultiplied alpha", "Source Eye ComputeNPRDiffuse")
     main_lit = color_mix(tree, "ADD", 1.0, npr_premultiplied, matcap_contribution, "Source Eye mainLit before luminance desaturation", "Source Eye ComputeNPRDiffuse")
-    main_lit_luminance = luminance(tree, main_lit, "Source Eye mainLit luminance")
-    desaturation = _clamp(tree, _math(tree, "SUBTRACT", main_lit_luminance, 0.5, "Source Eye desaturation threshold"), 0.0, 0.5, "Source Eye desaturation amount")
-    desaturation_factor = _math(tree, "ADD", _math(tree, "MULTIPLY", desaturation, desaturation, "Source Eye desaturation square"), 1.0, "Source Eye desaturation factor")
-    main_lit_luminance_color = _combine_color(tree, main_lit_luminance, "Source Eye mainLit luminance color")
-    term1 = color_mix(
-        tree,
-        "ADD",
-        1.0,
-        color_mix(tree, "MULTIPLY", 1.0, color_mix(tree, "SUBTRACT", 1.0, main_lit, main_lit_luminance_color, "Source Eye mainLit chroma", "Source Eye ComputeNPRDiffuse"), _combine_color(tree, desaturation_factor, "Source Eye desaturation factor color"), "Source Eye desaturation scaled chroma", "Source Eye ComputeNPRDiffuse"),
-        main_lit_luminance_color,
-        "Source Eye DesaturateAroundLuma result",
-        "Source Eye ComputeNPRDiffuse",
-    )
+    term1 = main_light_chroma(tree, main_lit)
     final_color = color_mix(tree, "ADD", 1.0, term1, eye_direct_gated, "Source Eye mainLit plus explicit CP13 preview direct", "Source Eye Highlight")
+    variant_key = _eye_variant_key(parameters)
+    compiled_variant = variant_key in SOURCE_COMPILED_EYE_VARIANTS
+    if compiled_variant and additional_lights is not None:
+        extra: bpy.types.NodeSocket = _eye_fill(tree, additional_lights, geometry.outputs["Position"], light_n,
+                                               shadow_weight, npr_diffuse, alpha_premultiply)
+        final_color = color_mix(tree, "ADD", 1., final_color, extra, "Eye with live additional lights", "Eye Additional Mode0")
     for link in tuple(emission.inputs["Color"].links):
         tree.links.remove(link)
     tree.links.new(final_color, emission.inputs["Color"])
     tree["eye_shared_state_group"] = shared_state_group.name
-    variant_key = _eye_variant_key(parameters)
-    compiled_variant = variant_key in SOURCE_COMPILED_EYE_VARIANTS
     ramp_evidence = (
         "source_compiled_texture"
         if parameters.use_diff_ramp == 1.0
@@ -789,6 +824,7 @@ def build_eye_matcap_branch(
         "matcap_size": json.dumps(tuple(matcap_texture.image.size)) if matcap_texture is not None and matcap_texture.image is not None else "[]",
         "parallax_uv": parallax_uv.name if parallax_uv is not None else "disabled_by_source",
         "matcap_uv": matcap_uv.name if matcap_uv is not None else "disabled_by_source",
+        "additional_lighting": "mode0_point_spot" if tree.get("eye_additional_lights_connected") else "not_bound",
         "lighting_output": final_color.node.name,
         "source_diffuse_group": diffuse_group.name,
         "shared_state_group": shared_state_group.name,

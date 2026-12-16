@@ -18,7 +18,7 @@ from typing import Callable
 import bpy
 
 from character_node_graph import color_mix, math_node, node
-from character_rain_droplets import build_source_drop_hash_nodes
+from character_rain_droplets import source_drop_hash_lanes
 from character_weather_nodes import scalar_mix, smoothstep
 
 
@@ -83,56 +83,138 @@ def _oriented(tree: bpy.types.NodeTree, values: tuple[Scalar, Scalar, Scalar], f
     return values[0], scalar_mix(tree, flag, values[1], values[2], label + " y"), scalar_mix(tree, flag, values[2], _math(tree, "MULTIPLY", values[1], z_sign, label + " alternate z"), label + " z")
 
 
-def _drop_plane(
+Socket = bpy.types.NodeSocket
+Triplet = tuple[Socket, Socket, Socket]
+Layer = tuple[Socket, tuple[Socket, Socket], tuple[Socket, Socket]]
+
+
+def _lanes(tree: bpy.types.NodeTree, operation: str, a: Scalar, b: Scalar, label: str) -> Socket:
+    """Use XYZ as three independent scalars, in XZ, XY, ZY projection order."""
+    if operation in {"SQRT", "LESS_THAN", "GREATER_THAN"}:
+        if not isinstance(a, bpy.types.NodeSocket):
+            raise TypeError(f"Expected three projected values for {operation}: {label}")
+        parts: Triplet = _separate(tree, a, label + " lanes")
+        return _combine(tree, tuple(_math(tree, operation, x, b, label + axis) for x, axis in zip(parts, "XYZ", strict=True)),
+                        label)
+    left: Vector = (a, a, a) if isinstance(a, (int, float)) else a
+    right: Vector = (b, b, b) if isinstance(b, (int, float)) else b
+    return _vector(tree, "FRACTION" if operation == "FRACT" else operation, left, right, label)
+
+
+def _lane_mix(tree: bpy.types.NodeTree, weight: Scalar, a: Scalar, b: Scalar, label: str) -> Socket:
+    inverse: Socket = _lanes(tree, "SUBTRACT", 1., weight, label + " inverse")
+    first: Socket = _lanes(tree, "MULTIPLY", a, inverse, label + " first")
+    return _lanes(tree, "ADD", first, _lanes(tree, "MULTIPLY", b, weight, label + " second"), label)
+
+
+def _lane_clamp(tree: bpy.types.NodeTree, x: Socket, low: float, high: float, label: str) -> Socket:
+    return _lanes(tree, "MINIMUM", _lanes(tree, "MAXIMUM", x, low, label + " lower"), high, label)
+
+
+def _lane_fade(tree: bpy.types.NodeTree, low: Scalar, high: Scalar, x: Socket, label: str) -> Socket:
+    numerator: Socket = _lanes(tree, "SUBTRACT", x, low, label + " numerator")
+    width: Socket = _lanes(tree, "SUBTRACT", high, low, label + " width")
+    t: Socket = _lane_clamp(tree, _lanes(tree, "DIVIDE", numerator, width, label + " ratio"), 0., 1., label + " t")
+    square: Socket = _lanes(tree, "MULTIPLY", t, t, label + " square")
+    double: Socket = _lanes(tree, "MULTIPLY", t, 2., label + " double")
+    return _lanes(tree, "MULTIPLY", square, _lanes(tree, "SUBTRACT", 3., double, label + " remainder"), label)
+
+
+def _project(tree: bpy.types.NodeTree, xyz: tuple[Scalar, Scalar, Scalar], label: str) -> tuple[Socket, Socket]:
+    x, y, z = xyz
+    return _combine(tree, (x, x, z), label + " horizontal"), _combine(tree, (z, y, y), label + " vertical")
+
+
+def _drop_rotation(tree: bpy.types.NodeTree, gravity: tuple[Scalar, Scalar, Scalar]) -> Triplet:
+    a, b = _project(tree, gravity, "Projected gravity")
+    x2: Socket = _lanes(tree, "MULTIPLY", a, a, "Gravity X squared")
+    y2: Socket = _lanes(tree, "MULTIPLY", b, b, "Gravity Y squared")
+    g2: Socket = _lanes(tree, "ADD", x2, y2, "Gravity length squared")
+    active: Socket = _lanes(tree, "GREATER_THAN", g2, 9.999999747378752e-6, "Gravity branch")
+    safe: Socket = _lanes(tree, "MAXIMUM", g2, 1e-16, "Gravity denominator")
+    inverse: Socket = _lanes(tree, "DIVIDE", 1., _lanes(tree, "SQRT", safe, 0., "Gravity length"), "Inverse length")
+    return active, _lanes(tree, "MULTIPLY", a, inverse, "Gravity X"), _lanes(tree, "MULTIPLY", b, inverse, "Gravity Y")
+
+
+def _plane_max(tree: bpy.types.NodeTree, vector: Socket, label: str) -> Socket:
+    a, b, c = _separate(tree, vector, label + " planes")
+    return _math(tree, "MAXIMUM", a, _math(tree, "MAXIMUM", b, c, label + " tail"), label)
+
+
+def _plane_sum(tree: bpy.types.NodeTree, vector: Socket, label: str) -> Socket:
+    a, b, c = _separate(tree, vector, label + " planes")
+    return _math(tree, "ADD", _math(tree, "ADD", a, b, label + " head"), c, label)
+
+
+def _layer(
     tree: bpy.types.NodeTree,
-    pair: tuple[Scalar, Scalar],
-    gravity: tuple[Scalar, Scalar],
-    weight: Scalar,
+    position: tuple[Scalar, Scalar, Scalar],
+    rotation: Triplet,
+    weight: Socket,
+    frequency: float,
     radius_scale: Scalar,
     phase: Scalar,
     animated: Scalar,
     threshold: Scalar,
     label: str,
-) -> tuple[bpy.types.NodeSocket, tuple[bpy.types.NodeSocket, bpy.types.NodeSocket], tuple[bpy.types.NodeSocket, bpy.types.NodeSocket]]:
-    """Build one compiled plane: coverage, gradient and two radius statistics."""
-    def m(operation: str, a: Scalar, b: Scalar, suffix: str) -> bpy.types.NodeSocket:
-        return _math(tree, operation, a, b, label + " " + suffix)
+) -> Layer:
+    """Share cell math across projections without changing the hash or reduction order."""
+    def m(operation: str, a: Scalar, b: Scalar, suffix: str) -> Socket:
+        return _lanes(tree, operation, a, b, label + " " + suffix)
 
-    cell = tuple(m("FLOOR", value, 0.0, "cell " + str(index)) for index, value in enumerate(pair))
-    primary, secondary = build_source_drop_hash_nodes(tree, cell[0], cell[1], label)
-    radius = m("MULTIPLY", m("MULTIPLY", 0.25, scalar_mix(tree, primary[0], 0.6000000238418579, 1.0, label + " cell radius"), "radius base"), radius_scale, "radius")
-    offsets = tuple(m("SUBTRACT", m("ADD", m("SUBTRACT", pair[index], cell[index], "cell offset " + str(index)), m("MULTIPLY", m("SUBTRACT", m("MULTIPLY", secondary[index], 2.0, "jitter doubled " + str(index)), 1.0, "jitter signed " + str(index)), 0.25, "jitter " + str(index)), "offset " + str(index)), 0.5, "centered offset " + str(index)) for index in range(2))
-    g2 = m("ADD", m("MULTIPLY", gravity[0], gravity[0], "gravity x squared"), m("MULTIPLY", gravity[1], gravity[1], "gravity y squared"), "gravity length squared")
-    use_rotation = m("GREATER_THAN", g2, 9.999999747378752e-6, "gravity rotation branch")
-    inv_length = m("DIVIDE", 1.0, m("SQRT", m("MAXIMUM", g2, 1e-16, "safe unused gravity denominator"), 0.0, "gravity length"), "gravity inverse length")
-    gx, gy = tuple(m("MULTIPLY", value, inv_length, "gravity unit " + str(index)) for index, value in enumerate(gravity))
-    rotated_x = m("ADD", m("MULTIPLY", offsets[0], m("MULTIPLY", gy, -1.0, "minus gravity y"), "rotated x first"), m("MULTIPLY", offsets[1], gx, "rotated x second"), "rotated x")
-    rotated_y = m("MULTIPLY", m("ADD", m("MULTIPLY", offsets[0], gx, "rotated y first"), m("MULTIPLY", offsets[1], gy, "rotated y second"), "rotated y sum"), -1.0, "rotated y")
-    ox = scalar_mix(tree, use_rotation, offsets[0], rotated_x, label + " selected offset x")
-    oy = scalar_mix(tree, use_rotation, offsets[1], rotated_y, label + " selected offset y")
-    ex = m("MULTIPLY", ox, 1.25, "ellipse x")
-    ey = m("MULTIPLY", oy, scalar_mix(tree, m("LESS_THAN", oy, 0.0, "ellipse sign"), 0.75, 1.25, label + " ellipse aspect"), "ellipse y")
-    distance = m("SQRT", m("ADD", m("MULTIPLY", ex, ex, "ellipse x squared"), m("MULTIPLY", ey, ey, "ellipse y squared"), "ellipse squared length"), 0.0, "ellipse length")
-    clock = m("ADD", phase, primary[0], "cell phase")
-    clock = scalar_mix(tree, animated, scalar_mix(tree, _clamp(tree, clock, 0.0, 1.0, label + " static phase clamp"), 0.2199999988079071, 0.8500000238418579, label + " static phase"), m("FRACT", clock, 0.0, "animated phase"), label + " phase branch")
-    lifetime = m("MULTIPLY", smoothstep(tree, 0.20000000298023224, 0.2199999988079071, clock, label + " grow"), smoothstep(tree, 0.8500000238418579, 0.550000011920929, clock, label + " fade"), "lifetime")
-    inside = m("SUBTRACT", 1.0, m("LESS_THAN", smoothstep(tree, radius, 0.0, distance, label + " radial coverage"), 0.0010000000474974513, "outside radius"), "inside radius")
-    chosen = m("SUBTRACT", 1.0, m("LESS_THAN", m("SUBTRACT", primary[1], 0.10000000149011612, "cell threshold value"), threshold, "cell rejected"), "cell chosen")
-    shape = m("MULTIPLY", m("MULTIPLY", lifetime, inside, "radial lifetime"), chosen, "cell shape")
-    coverage = m("MULTIPLY", shape, weight, "weighted coverage")
-    gradient_scale = scalar_mix(tree, secondary[0], 0.25, 0.5, label + " gradient scale")
-    gradients = tuple(m("MULTIPLY", m("MULTIPLY", _clamp(tree, m("DIVIDE", value, radius, "gradient ratio " + str(index)), -1.0, 1.0, label + " gradient clamp " + str(index)), gradient_scale, "gradient scale " + str(index)), coverage, "weighted gradient " + str(index)) for index, value in enumerate((ex, ey)))
-    ring = m("MULTIPLY", radius, coverage, "weighted radius amplitude"), m("MULTIPLY", m("SUBTRACT", radius, distance, "radius distance"), weight, "weighted radius distance")
-    return coverage, gradients, ring
+    scaled: Triplet = tuple(_math(tree, "MULTIPLY", value, frequency, label + " coordinate " + str(i))
+                            for i, value in enumerate(position))
+    pair: tuple[Socket, Socket] = _project(tree, scaled, label)
+    use_rotation, gx, gy = rotation
+    cell: tuple[Socket, Socket] = tuple(m("FLOOR", value, 0.0, "cell " + str(i)) for i, value in enumerate(pair))
+    primary, secondary = source_drop_hash_lanes(m, cell[0], cell[1], "seed")
+    size: Socket = _lane_mix(tree, primary[0], .6000000238418579, 1., label + " size variation")
+    radius: Socket = m("MULTIPLY", m("MULTIPLY", .25, size, "radius base"), radius_scale, "radius")
 
+    def offset(index: int) -> Socket:
+        axis: str = str(index)
+        fraction: Socket = m("SUBTRACT", pair[index], cell[index], "cell offset " + axis)
+        jitter: Socket = m("SUBTRACT", m("MULTIPLY", secondary[index], 2., "jitter doubled " + axis), 1., "signed " + axis)
+        local: Socket = m("ADD", fraction, m("MULTIPLY", jitter, .25, "jitter " + axis), "local " + axis)
+        return m("SUBTRACT", local, .5, "centered " + axis)
 
-def _layer(tree: bpy.types.NodeTree, position: tuple[Scalar, Scalar, Scalar], gravity: tuple[Scalar, Scalar, Scalar], weights: tuple[Scalar, Scalar, Scalar], frequency: float, radius_scale: Scalar, phase: Scalar, animated: Scalar, threshold: Scalar, label: str) -> tuple[bpy.types.NodeSocket, tuple[bpy.types.NodeSocket, bpy.types.NodeSocket], tuple[bpy.types.NodeSocket, bpy.types.NodeSocket]]:
-    scaled = tuple(_math(tree, "MULTIPLY", value, frequency, label + " coordinate " + str(index)) for index, value in enumerate(position))
-    planes = tuple(_drop_plane(tree, (scaled[a], scaled[b]), (gravity[a], gravity[b]), weights[w], radius_scale, phase, animated, threshold, label + " " + plane) for a, b, w, plane in ((0, 2, 1, "XZ"), (0, 1, 2, "XY"), (2, 1, 0, "ZY")))
-    coverage = _math(tree, "MAXIMUM", planes[0][0], _math(tree, "MAXIMUM", planes[1][0], planes[2][0], label + " coverage latter maximum"), label + " coverage maximum")
-    gradient = tuple(_math(tree, "ADD", _math(tree, "ADD", planes[0][1][i], planes[1][1][i], label + " gradient first sum " + str(i)), planes[2][1][i], label + " gradient sum " + str(i)) for i in range(2))
-    ring = tuple(_math(tree, "MAXIMUM", planes[0][2][i], _math(tree, "MAXIMUM", planes[1][2][i], planes[2][2][i], label + " ring latter maximum " + str(i)), label + " ring maximum " + str(i)) for i in range(2))
-    return coverage, gradient, ring
+    x, y = offset(0), offset(1)
+    rotated_x: Socket = m("ADD", m("MULTIPLY", x, m("MULTIPLY", gy, -1., "minus gravity y"), "rotation xx"),
+                          m("MULTIPLY", y, gx, "rotation xy"), "rotated x")
+    rotated_y: Socket = m("MULTIPLY", m("ADD", m("MULTIPLY", x, gx, "rotation yx"),
+                                         m("MULTIPLY", y, gy, "rotation yy"), "vertical"), -1., "rotated y")
+    ox: Socket = _lane_mix(tree, use_rotation, x, rotated_x, label + " oriented x")
+    oy: Socket = _lane_mix(tree, use_rotation, y, rotated_y, label + " oriented y")
+    ex: Socket = m("MULTIPLY", ox, 1.25, "ellipse x")
+    ey: Socket = m("MULTIPLY", oy, _lane_mix(tree, m("LESS_THAN", oy, 0., "ellipse sign"), .75, 1.25,
+                                             label + " ellipse scale"), "ellipse y")
+    square: Socket = m("ADD", m("MULTIPLY", ex, ex, "ellipse xx"), m("MULTIPLY", ey, ey, "ellipse yy"), "length squared")
+    distance: Socket = m("SQRT", square, 0., "ellipse length")
+    seed: Socket = m("ADD", phase, primary[0], "cell phase")
+    still: Socket = _lane_mix(tree, _lane_clamp(tree, seed, 0., 1., label + " static phase"),
+                              .2199999988079071, .8500000238418579, label + " still")
+    clock: Socket = _lane_mix(tree, animated, still, m("FRACT", seed, 0., "animated phase"), label + " clock")
+    rise: Socket = _lane_fade(tree, .20000000298023224, .2199999988079071, clock, label + " rise")
+    fall: Socket = _lane_fade(tree, .8500000238418579, .550000011920929, clock, label + " fall")
+    lifetime: Socket = m("MULTIPLY", rise, fall, "lifetime")
+    edge: Socket = _lane_fade(tree, radius, 0., distance, label + " radial edge")
+    inside: Socket = m("SUBTRACT", 1., m("LESS_THAN", edge, .0010000000474974513, "outside radius"), "inside radius")
+    noise: Socket = m("SUBTRACT", primary[1], .10000000149011612, "threshold value")
+    chosen: Socket = m("SUBTRACT", 1., m("LESS_THAN", noise, threshold, "cell rejected"), "cell chosen")
+    shape: Socket = m("MULTIPLY", m("MULTIPLY", lifetime, inside, "radial lifetime"), chosen, "cell shape")
+    coverage: Socket = m("MULTIPLY", shape, weight, "weighted coverage")
+    gain: Socket = _lane_mix(tree, secondary[0], .25, .5, label + " gradient scale")
+
+    def gradient(value: Socket, axis: str) -> Socket:
+        ratio: Socket = m("DIVIDE", value, radius, "gradient ratio " + axis)
+        bounded: Socket = _lane_clamp(tree, ratio, -1., 1., label + " gradient " + axis)
+        amplitude: Socket = m("MULTIPLY", bounded, gain, "gradient amplitude " + axis)
+        return _plane_sum(tree, m("MULTIPLY", amplitude, coverage, "weighted " + axis), label + " gradient " + axis)
+
+    ring: Socket = m("MULTIPLY", radius, coverage, "weighted radius amplitude")
+    gap: Socket = m("MULTIPLY", m("SUBTRACT", radius, distance, "radius distance"), weight, "weighted distance")
+    return (_plane_max(tree, coverage, label + " coverage"), (gradient(ex, "X"), gradient(ey, "Y")),
+            (_plane_max(tree, ring, label + " radius"), _plane_max(tree, gap, label + " distance")))
 
 
 def build_skin_rain(source_shader_sha256: str, layout: Callable[[bpy.types.NodeTree], None]) -> bpy.types.ShaderNodeTree:
@@ -200,8 +282,10 @@ def build_skin_rain(source_shader_sha256: str, layout: Callable[[bpy.types.NodeT
     threshold = _math(tree, "SUBTRACT", 1., _math(tree, "MULTIPLY", .800000011920929, scalar_mix(tree, wet_only, e["Rain Intensity"], wet, "Source rain or wet selection"), "Source cell gate amount"), "Source cell threshold")
     time = scalar_mix(tree, animated, 1., e["Native Time X"], "Source time branch")
     phases = tuple(_math(tree, "MULTIPLY", time, scalar_mix(tree, animated, _math(tree, "SUBTRACT", 1., wet, "Static wet speed " + str(i)), speed, "Layer speed " + str(i)), "Layer phase " + str(i)) for i, speed in enumerate((3., 4.345600128173828)))
-    first = _layer(tree, position, gravity, weights, 24., radius_scale, phases[0], animated, threshold, "First layer")
-    second = _layer(tree, position, gravity, weights, 36.27000045776367, radius_scale, phases[1], animated, threshold, "Second layer")
+    rotation: Triplet = _drop_rotation(tree, gravity)
+    planes: Socket = _combine(tree, (weights[1], weights[2], weights[0]), "Projection weights XZ XY ZY")
+    first = _layer(tree, position, rotation, planes, 24., radius_scale, phases[0], animated, threshold, "First layer")
+    second = _layer(tree, position, rotation, planes, 36.27000045776367, radius_scale, phases[1], animated, threshold, "Second layer")
     second_enabled = _math(tree, "SUBTRACT", 1., _math(tree, "GREATER_THAN", first[2][0], .009999999776482582, "First radius suppresses second"), "Source second frequency gate")
     ring = tuple(_math(tree, "MAXIMUM", first[2][i], _math(tree, "MULTIPLY", _math(tree, "MULTIPLY", second[2][i], factor, "Second radius normalization " + str(i)), second_enabled, "Second radius gate " + str(i)), "Combined radius statistic " + str(i)) for i, factor in enumerate((.661703884601593, 1.)))
     base_normal = e["Geometric Normal"]

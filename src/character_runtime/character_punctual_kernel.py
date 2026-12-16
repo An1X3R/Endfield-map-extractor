@@ -2,7 +2,7 @@
 from __future__ import annotations
 import bpy
 from character_node_graph import node,math_node,color_mix
-from character_weather_nodes import vector_math,combine_vector,scalar_mix
+from character_weather_nodes import vector_math,scalar_mix
 
 
 def build_skin_punctual(name: str) -> bpy.types.ShaderNodeTree:
@@ -15,6 +15,7 @@ def build_skin_punctual(name: str) -> bpy.types.ShaderNodeTree:
         tree.interface.new_socket(name=label,in_out='INPUT',socket_type=kind)
     for label,kind in (('Contribution','NodeSocketColor'),('Attenuation','NodeSocketFloat'),('GGX','NodeSocketFloat')):
         tree.interface.new_socket(name=label,in_out='OUTPUT',socket_type=kind)
+    tree.interface.new_socket(name='Wrapped Radiance', in_out='OUTPUT', socket_type='NodeSocketColor')
     entry=node(tree,'NodeGroupInput','Explicit additional-light inputs',section);output=node(tree,'NodeGroupOutput','Additional Skin contribution',section);v=entry.outputs
     def s(op: str,a: bpy.types.NodeSocket|float,b: bpy.types.NodeSocket|float,label: str) -> bpy.types.NodeSocket:return math_node(tree,op,a,b,label,section)
     def vec(op: str,a: bpy.types.NodeSocket,b: bpy.types.NodeSocket|tuple[float,float,float],label: str) -> bpy.types.NodeSocket:return vector_math(tree,op,a,b,label).outputs[0]
@@ -53,6 +54,7 @@ def build_skin_punctual(name: str) -> bpy.types.ShaderNodeTree:
     wrap_ndl=dot(wrap_normal,direction,'Source punctual wrap NdotL')
     wrap=scalar_mix(tree,sat(s('ADD',.5,wrap_ndl,'Source half-offset wrap NdotL'),'Punctual half-offset'),s('MULTIPLY',.5,v['Wrap'],'Source wrap minimum'),1.,'Source plain diffuse wrap')
     radiant=col('MULTIPLY',radiant,s('MULTIPLY',normalize,wrap,'Source normalized plain wrap'),'Wrapped additional radiance')
+    tree.links.new(radiant, output.inputs['Wrapped Radiance'])
     h=unit(vec('ADD',view,direction,'Local light view half vector'),'Normalize punctual half vector')
     sn=unit(v['Specular Normal'],'Normalize punctual specular normal');nh=dot(sn,h,'Punctual NdotH');nv=sat(dot(sn,view,'Punctual NdotV'),'Punctual NV')
     rough=s('MAXIMUM',.0078125,s('MULTIPLY',v['Perceptual Roughness'],v['Perceptual Roughness'],'Punctual roughness square'),'Punctual alpha minimum');a2=s('MULTIPLY',rough,rough,'Punctual alpha square')

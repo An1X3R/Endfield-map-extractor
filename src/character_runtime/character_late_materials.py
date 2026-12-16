@@ -7,6 +7,8 @@ import math
 
 import bpy
 from mathutils import Vector
+from character_fur_transmission import FUR_LIGHTING
+from character_node_graph import INVERSE_VIEW_Z
 from patch_character_hgrp import source_keywords
 
 
@@ -47,28 +49,30 @@ def _source_switches(tree: bpy.types.ShaderNodeTree) -> dict[str, bool]:
     return values
 
 
-def _supported_standard_reason(switches: dict[str, bool]) -> str | None:
-    if not switches['_UseBumpMap']:
-        return 'Unmapped normal variant has no attachment proof'
-    special = ('_UseCharacterFur', '_Pantyhose')
-    enabled = tuple(name for name in special if name in switches and switches[name])
-    if enabled:
-        return f'Special source branches outside the current Standard path: {enabled}'
+def _supported_standard_reason(tree: bpy.types.ShaderNodeTree, switches: dict[str, bool]) -> str | None:
+    missing: tuple[str, ...] = tuple(name for name in REQUIRED_SWITCHES if name != '_Pantyhose' and name not in switches)
+    if missing:
+        return f'Standard lighting switches missing: {missing}'
+    if switches['_UseCharacterFur'] and not tree.get(FUR_LIGHTING):
+        return 'Fur source variant lacks the plain shell lighting inputs'
+    if switches.get('_Pantyhose'):
+        return 'Special source branch outside the current Standard path: _Pantyhose'
     silk = switches['_SilkStockings']
+    if not switches['_UseBumpMap'] and (silk or switches['_ClearCoat'] or switches['_UseAnisotropy']):
+        return 'Special lighting without a normal map has no attachment proof'
     if silk and (switches['_ClearCoat'] or switches['_UseAnisotropy']):
         return 'Combined Silk and special specular variant has no attachment proof'
     mapped = switches['_UseMetallicGlossMap']
-    ramped = switches['_UseSpecRampMap']
     if silk and (switches['_SilkStockingsAdvance'] or not mapped):
         return 'Advanced or unmapped Silk variant has no attachment proof'
-    if not ramped and not (silk and mapped):
-        return 'No-SpecRamp variant requires mapped nonadvanced Silk'
+    if switches['_UseAnisotropy'] and not mapped:
+        return 'Anisotropy requires the source metal-gloss green channel'
     return None
 
 
 def supported_standard_reason(tree: bpy.types.ShaderNodeTree) -> str | None:
     """Return why a source feature combination is outside the connected path."""
-    return _supported_standard_reason(_source_switches(tree))
+    return _supported_standard_reason(tree, _source_switches(tree))
 
 
 def _shared_cp13_w(visible: frozenset[str]) -> float:
@@ -122,7 +126,7 @@ def attach_supported_late_materials(
                    if tree.name in visible and tree.get('source_shader') == 'HGRP/CharacterNPR')
     source_branches = tuple((tree, _source_switches(tree)) for tree in groups)
     cp13_w = (_shared_cp13_w(visible)
-              if any(_supported_standard_reason(switches) is None for _, switches in source_branches) else None)
+              if any(_supported_standard_reason(tree, switches) is None for tree, switches in source_branches) else None)
     states = tuple(sorted(
         (tree for tree in bpy.data.node_groups
          if tree.get('bound_light') in ('EF Fill Point', 'EF Fill Spot')),
@@ -142,7 +146,7 @@ def attach_supported_late_materials(
     kernel: bpy.types.ShaderNodeTree | None = None
     dry_weather: bpy.types.ShaderNodeTree | None = None
     for tree, switches in source_branches:
-        reason = _supported_standard_reason(switches)
+        reason = _supported_standard_reason(tree, switches)
         if reason is None and native_weather and '_CHARACTER_FUR' in source_keywords(tree):
             reason = 'Explicit per-draw weather input is limited to the non-Fur Standard keyword family'
         source_identity = str(tree.get('source_identity', tree.name))
@@ -161,7 +165,7 @@ def attach_supported_late_materials(
         camera.vector_type = 'VECTOR'
         camera.convert_from = 'CAMERA'
         camera.convert_to = 'WORLD'
-        camera.inputs[0].default_value = (0., 0., 1.)
+        camera.inputs[0].default_value = INVERSE_VIEW_Z
         main = attach_standard_main_light(tree, camera.outputs[0], Vector((0., 0., 1.)), cp13_w, layout)
         silk: dict[str, object] | None = None
         if switches['_SilkStockings']:

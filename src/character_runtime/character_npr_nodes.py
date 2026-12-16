@@ -11,7 +11,10 @@ from typing import Callable, Mapping
 
 import bpy
 
-from character_node_graph import node, math_node, color_mix
+from character_node_graph import INVERSE_VIEW_Z, node, math_node, color_mix
+
+
+LUMA_WEIGHTS: tuple[float, float, float] = (0.2126729041337967, 0.7151522040367126, 0.07217500358819962)
 
 
 @dataclass(frozen=True)
@@ -44,7 +47,8 @@ def make_artist_lighting(settings: ArtistLighting, layout: Callable[[bpy.types.N
         control = node(tree, "ShaderNodeValue", name, "Artist Lighting")
         control.outputs[0].default_value = value
         tree.links.new(control.outputs[0], output.inputs[name])
-    tree["scope"] = "Artist state, not recovered _CharacterParams values. LUT weight is a diagnostic enable control."
+    _camera_wrap(tree, direction.outputs[0], output)
+    tree["scope"] = "Camera-dependent Standard/Hair wrap. CP11.w and CP12.x are editable zero-initialized host inputs."
     layout(tree)
     return tree
 
@@ -132,10 +136,34 @@ def shadow_lut(tree: bpy.types.NodeTree, albedo: bpy.types.NodeSocket, image: bp
 
 
 def luminance(tree: bpy.types.NodeTree, color: bpy.types.NodeSocket, label: str) -> bpy.types.NodeSocket:
-    split = node(tree, "ShaderNodeSeparateColor", label, "Source NPR Local Arithmetic")
-    tree.links.new(color, split.inputs[0])
-    products = tuple(math_node(tree, "MULTIPLY", split.outputs[channel], coefficient, "Source luminance component", "Source NPR Local Arithmetic") for channel, coefficient in zip(("Red", "Green", "Blue"), (0.2126729, 0.7151522, 0.0721750)))
-    return math_node(tree, "ADD", math_node(tree, "ADD", products[0], products[1], "Source luminance RG", "Source NPR Local Arithmetic"), products[2], "Source luminance RGB", "Source NPR Local Arithmetic")
+    dot = node(tree, "ShaderNodeVectorMath", label, "Source NPR Local Arithmetic")
+    dot.operation = "DOT_PRODUCT"
+    tree.links.new(color, dot.inputs[0])
+    dot.inputs[1].default_value = LUMA_WEIGHTS
+    return dot.outputs["Value"]
+
+
+def main_light_chroma(tree: bpy.types.NodeTree, color: bpy.types.NodeSocket) -> bpy.types.NodeSocket:
+    """Compute C + (C - Y) * clamp(Y - 0.5, 0, 0.5)^2 before additive light."""
+    section = "Main Light Chroma"
+    gray = luminance(tree, color, "Main light luminance")
+    control = node(tree, "ShaderNodeMapRange", "Main light luminance above midpoint", section)
+    control.interpolation_type = "LINEAR"
+    control.clamp = True
+    control.inputs["From Min"].default_value = 0.5
+    control.inputs["From Max"].default_value = 1.0
+    control.inputs["To Min"].default_value = 0.0
+    control.inputs["To Max"].default_value = 0.5
+    tree.links.new(gray, control.inputs["Value"])
+    q = control.outputs["Result"]
+    factor = math_node(tree, "MULTIPLY", q, q, "Main light excess chroma", section)
+    delta = vector_node(tree, "SUBTRACT", color, gray, "Main light RGB minus luma")
+    result = node(tree, "ShaderNodeVectorMath", "Source main light chroma", section)
+    result.operation = "MULTIPLY_ADD"
+    tree.links.new(delta.outputs[0], result.inputs[0])
+    tree.links.new(factor, result.inputs[1])
+    tree.links.new(color, result.inputs[2])
+    return result.outputs[0]
 
 
 def shadow_color(tree: bpy.types.NodeTree, albedo: bpy.types.NodeSocket, floats: Mapping[str, float], samples: Mapping[str, bpy.types.Node], lighting: bpy.types.Node) -> bpy.types.NodeSocket:
@@ -153,7 +181,57 @@ def shadow_color(tree: bpy.types.NodeTree, albedo: bpy.types.NodeSocket, floats:
     return color_mix(tree, "ADD", 1.0, scaled, lum, "Source ComputeShadowColor", "Source Shadow Color")
 
 
-def apply_diffuse_response(tree: bpy.types.NodeTree, shader_name: str, floats: Mapping[str, float], samples: Mapping[str, bpy.types.Node], albedo: bpy.types.NodeSocket, bsdf: bpy.types.Node, lighting_tree: bpy.types.ShaderNodeTree, null_texture_defaults: Mapping[str, str]) -> bpy.types.NodeSocket:
+def _camera_wrap(
+    tree: bpy.types.ShaderNodeTree, light: bpy.types.NodeSocket, output: bpy.types.Node,
+) -> None:
+    """Build the Standard, Fur and Hair ramp controls once per rig."""
+    section = "Source Camera Backlight"
+    camera = node(tree, "ShaderNodeVectorTransform", "Inverse view Z toward camera", section)
+    camera.vector_type = "VECTOR"
+    camera.convert_from = "CAMERA"
+    camera.convert_to = "WORLD"
+    camera.inputs[0].default_value = INVERSE_VIEW_Z
+    view = vector_node(tree, "NORMALIZE", camera.outputs[0], None, "Unit inverse view Z").outputs[0]
+    height = node(tree, "ShaderNodeSeparateXYZ", "Camera elevation components", section)
+    tree.links.new(view, height.inputs[0])
+    elevation = math_node(tree, "ABSOLUTE", height.outputs["Z"], 0.0, "Absolute camera height", section)
+    fade = node(tree, "ShaderNodeMapRange", "Fade wrap near vertical views", section)
+    fade.interpolation_type = "SMOOTHSTEP"
+    fade.clamp = True
+    fade.inputs["From Min"].default_value = 0.25
+    fade.inputs["From Max"].default_value = 0.75
+    fade.inputs["To Min"].default_value = 1.0
+    fade.inputs["To Max"].default_value = 0.0
+    tree.links.new(elevation, fade.inputs["Value"])
+
+    # Preserve the shader's half-precision floor for L only. The dot uses XY.
+    flat_light = vector_node(tree, "MULTIPLY_ADD", light, None, "Horizontal Sun with minimum Z")
+    flat_light.inputs[1].default_value = (1.0, 1.0, 0.0)
+    flat_light.inputs[2].default_value = (0.0, 0.0, 2.0 ** -14)
+    flat_view = vector_node(tree, "MULTIPLY", view, None, "Horizontal camera")
+    flat_view.inputs[1].default_value = (1.0, 1.0, 0.0)
+    sun_xy = vector_node(tree, "NORMALIZE", flat_light.outputs[0], None, "Normalize projected Sun")
+    view_xy = vector_node(tree, "NORMALIZE", flat_view.outputs[0], None, "Normalize projected camera")
+    dot = vector_node(tree, "DOT_PRODUCT", sun_xy.outputs[0], view_xy.outputs[0], "Horizontal view dot Sun")
+    facing = math_node(tree, "MULTIPLY", dot.outputs["Value"], -1.0, "Saturate opposing light", section)
+    facing.node.use_clamp = True
+    weight = math_node(tree, "MULTIPLY", facing, fade.outputs[0], "Camera backlight weight", section)
+
+    mix = node(tree, "ShaderNodeValue", "CP12 X Backlight Mix", section)
+    offset = node(tree, "ShaderNodeValue", "CP11 W NdotL Offset", section)
+    mix.outputs[0].default_value = offset.outputs[0].default_value = 0.0
+    keep = math_node(tree, "SUBTRACT", 1.0, mix.outputs[0], "Backlight complement", section)
+    wrap = math_node(tree, "MULTIPLY", weight, keep, "Source camera-driven wrap", section)
+    bias = math_node(tree, "MULTIPLY", offset.outputs[0], mix.outputs[0], "CP11 W times CP12 X", section)
+    tree.interface.new_socket(name="Horizontal Sun", in_out="OUTPUT", socket_type="NodeSocketVector")
+    tree.links.new(sun_xy.outputs[0], output.inputs["Horizontal Sun"])
+    for name, source in (("Backlight Wrap", wrap), ("Backlight Bias", bias), ("Backlight Facing", facing),
+                         ("Backlight Complement", keep)):
+        tree.interface.new_socket(name=name, in_out="OUTPUT", socket_type="NodeSocketFloat")
+        tree.links.new(source, output.inputs[name])
+
+
+def apply_diffuse_response(tree: bpy.types.NodeTree, shader_name: str, keywords: tuple[str, ...], floats: Mapping[str, float], samples: Mapping[str, bpy.types.Node], albedo: bpy.types.NodeSocket, bsdf: bpy.types.Node, lighting_tree: bpy.types.ShaderNodeTree, null_texture_defaults: Mapping[str, str]) -> bpy.types.NodeSocket:
     """Return a shared-engine shader; source sampling feeds an artist lighting approximation."""
     lighting = node(tree, "ShaderNodeGroup", "Artist global state - not game constants", "Artist Lighting")
     lighting.node_tree = lighting_tree
@@ -163,10 +241,15 @@ def apply_diffuse_response(tree: bpy.types.NodeTree, shader_name: str, floats: M
     direction = vector_node(tree, "NORMALIZE", lighting.outputs["Direction"], None, "Normalize artist light direction").outputs[0]
     ndotl = vector_node(tree, "DOT_PRODUCT", normal, direction, "Artist N dot L").outputs["Value"]
     adjusted = ndotl
+    bias = lighting.outputs["Ramp Bias"]
     if shader_name != "HGRP/CharacterNPR_Skin":
+        weight = lighting.outputs["Wrap"]
+        if shader_name in {"HGRP/CharacterNPR", "HGRP/CharacterNPR_Hair"}:
+            weight = lighting.outputs["Backlight Wrap"]
+            bias = math_node(tree, "ADD", bias, lighting.outputs["Backlight Bias"], "Backlight and artist bias", "Artist Ramp Coordinates")
         wrap = math_node(tree, "MULTIPLY", math_node(tree, "SUBTRACT", 1.0, math_node(tree, "MULTIPLY", ndotl, ndotl, "NdotL squared", "Artist Ramp Coordinates"), "1 minus NdotL squared", "Artist Ramp Coordinates"), 0.5, "Source geometric wrap expression", "Artist Ramp Coordinates")
-        adjusted = math_node(tree, "ADD", ndotl, math_node(tree, "MULTIPLY", wrap, lighting.outputs["Wrap"], "Artist substitute for unbound camera/global wrap", "Artist Ramp Coordinates"), "Approx modified NdotL", "Artist Ramp Coordinates")
-    adjusted = math_node(tree, "ADD", adjusted, lighting.outputs["Ramp Bias"], "Artist substitute for unbound global ramp bias", "Artist Ramp Coordinates")
+        adjusted = math_node(tree, "ADD", ndotl, math_node(tree, "MULTIPLY", wrap, weight, "Weighted wrap", "Artist Ramp Coordinates"), "Wrapped NdotL", "Artist Ramp Coordinates")
+    adjusted = math_node(tree, "ADD", adjusted, bias, "Ramp bias", "Artist Ramp Coordinates")
     signed = math_node(tree, "MINIMUM", math_node(tree, "MAXIMUM", adjusted, -1.0, "Source ramp lower clamp", "Artist Ramp Coordinates"), 1.0, "Source ramp upper clamp", "Artist Ramp Coordinates")
     ramp_u = math_node(tree, "ADD", math_node(tree, "MULTIPLY", signed, 0.5, "Source ramp half scale", "Artist Ramp Coordinates"), 0.5, "Source signed ramp to U", "Artist Ramp Coordinates")
     if floats["_UseDiffRampMap"] == 1.0:

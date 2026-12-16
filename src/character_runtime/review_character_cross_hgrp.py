@@ -15,10 +15,11 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 from audit_character_materials import geometry_digest
 from rebuild_character_materials import render_view,object_value,float_value
 from patch_character_hgrp import attach_diffuse,build_profile_state,source_keywords,by_label
+from character_fur_transmission import supports_fur_lighting
 from character_hgrp_diffuse import build_hgrp_diffuse
 from character_hgrp_light_adapter import create_main_light
 from patch_character_sdf import make_face_anchor,attach_sdf
-from review_character_hgrp import visible_source_group_names,bind_face_anchor,bind_hair_frame,set_light,check_eye_response
+from review_character_hgrp import visible_source_group_names,bind_face_anchor,bind_hair_frame,hair_frame_anchor,set_light,check_eye_response
 from character_hair_lighting import HairShaderFrame,apply_hair_specular_branch,source_parameters as hair_parameters,line_map_binding_from_material,bind_source_line_map,hair_variant
 from character_eye_lighting import source_parameters as eye_parameters,build_eye_matcap_branch
 from patch_character_eye_lighting import eye_renderer_objects,add_tangent_sign_attribute,eye_material_instances,set_eye_controls,set_eye_response_mix,exact_source_record
@@ -115,9 +116,11 @@ def build_loaded_hgrp(profile_path: Path, shader_identity_path: Path, frames: Ch
     faces=tuple(t for t in skins if '_SDFLIGHTMAP' in source_keywords(t))
     preserved=[];connected=[]
     for tree in groups:
-        if tree['source_shader'] in ('HGRP/CharacterNPR','HGRP/CharacterNPR_Skin','HGRP/CharacterNPR_Hair') and '_CHARACTER_FUR' not in source_keywords(tree):
+        keywords: frozenset[str] = frozenset(source_keywords(tree))
+        ordinary: bool = tree['source_shader'] in ('HGRP/CharacterNPR','HGRP/CharacterNPR_Skin','HGRP/CharacterNPR_Hair') and '_CHARACTER_FUR' not in keywords
+        if ordinary or (tree['source_shader'] == 'HGRP/CharacterNPR' and supports_fur_lighting(tree, keywords)):
             attach_diffuse(tree,state,diffuse);connected.append(tree.name)
-        else:preserved.append({'group':tree.name,'shader':tree['source_shader'],'keywords':source_keywords(tree),'reason':'Keep the existing source-family branch; no Skin substitution.'})
+        else:preserved.append({'group':tree.name,'shader':tree['source_shader'],'keywords':sorted(keywords),'reason':'Keep the existing source-family branch; no Skin substitution.'})
     rigs=tuple(o for o in bpy.data.objects if o.type=='ARMATURE')
     if (hairs or faces) and len(rigs)!=1:raise ValueError('Face/hair host-frame binding requires an unambiguous armature')
     face_receipt=[]
@@ -132,28 +135,20 @@ def build_loaded_hgrp(profile_path: Path, shader_identity_path: Path, frames: Ch
     else:anchor_receipt={'status':'not_applicable','reason':'No visible source Skin SDF material'}
     hair_receipt=[]
     supported_hairs,hair_branch_status=select_hair_branches(hairs)
+    if supported_hairs:
+        frame: HairShaderFrame = HairShaderFrame(tuple(frames.hair_x), tuple(frames.hair_y), tuple(frames.hair_z),
+                                                (0., 0., 1.), 'fbx_root_frame_proxy_unverified')
+        hair_anchor: bpy.types.Object = hair_frame_anchor(rigs[0], frame)
     for tree in supported_hairs:
-        frame=HairShaderFrame(tuple(frames.hair_x),tuple(frames.hair_y),tuple(frames.hair_z),(0.,0.,1.),'fbx_root_frame_proxy_unverified')
         _,native=exact_source_record(tree);binding=line_map_binding_from_material(native);bind_source_line_map(tree,binding)
         receipt=asdict(apply_hair_specular_branch(tree,bpy.data.node_groups['EF Character Artist Lighting - APPROXIMATION'],hair_parameters(tree,frame,binding)))
-        receipt['live_frame']=bind_hair_frame(tree,rigs[0],frame);hair_receipt.append(receipt)
+        receipt['live_frame']=bind_hair_frame(tree,hair_anchor,frame);hair_receipt.append(receipt)
         response=node(tree,'ShaderNodeValue','Local HGRP response weight','HGRP Source Response');response.outputs[0].default_value=1.
         tree.links.new(response.outputs[0],by_label(tree,'Editable native-sampling response / baseline').inputs[0])
     hair_additional_support_rows: tuple[tuple[bpy.types.ShaderNodeTree,bool,str],...]=tuple((tree,*additional_hair_support(tree)) for tree in hairs)
     hair_source_state: dict[str,tuple[str,str,str,tuple[str,...]]]={tree.name:(tree['source_identity'],tree['source_floats'],tree['source_colors'],source_keywords(tree)) for tree in hairs}
     eye_receipt=[]
     eyes,eye_branch_status=select_eye_branches(groups)
-    if eyes:
-        add_tangent_sign_attribute(eye_renderer_objects(eyes))
-        eye_diffuse=build_hgrp_diffuse('EF HGRP Eye ComputeNPRDiffuse - Verified Equations');layout_shader_node_tree(eye_diffuse)
-        for tree in eyes:
-            eye_parameters(tree)
-            eye_receipt.append(build_eye_matcap_branch(tree,layout_shader_node_tree,state,eye_diffuse))
-        for tree in eyes:
-            parameters=eye_parameters(tree)
-            instances=eye_material_instances((tree,));set_eye_controls(instances,parameters.use_matcap,parameters.use_eye_highlight,(0.,0.,0.),parameters.parallax_scale);set_eye_response_mix(instances,1.)
-        preserved=[item for item in preserved if item['group'] not in {tree.name for tree in eyes}]
-        check_eye_response()
     for light in bpy.context.scene.objects:
         if light.type=='LIGHT':light.hide_render=True
     main_light=create_main_light('EF HGRP Main Sun',Vector((-.6,-1.,.7)),.9,(1.,1.,1.))
@@ -163,12 +158,24 @@ def build_loaded_hgrp(profile_path: Path, shader_identity_path: Path, frames: Ch
     spot=add_light('EF Fill Spot','SPOT',close+Vector((.65,-.65,.1))*extent,close,(1.,.58,.35),60.)
     for light in (point,spot):light.hide_render=True
     skin_receipt=[]
-    if skins or any(supported for _,supported,_ in hair_additional_support_rows):
+    if skins or eyes or any(supported for _,supported,_ in hair_additional_support_rows):
         states: tuple[bpy.types.ShaderNodeTree,...]=tuple(build_additional_light_state(light,AdditionalLightSettings(.004,extent*2.5,1.)) for light in (point,spot))
     else:
         states: tuple[bpy.types.ShaderNodeTree,...]=()
+    if skins or eyes:
+        punctual: bpy.types.ShaderNodeTree = build_skin_punctual('EF Compiled Skin Plain Additional Light')
+    if eyes:
+        add_tangent_sign_attribute(eye_renderer_objects(eyes))
+        eye_diffuse=build_hgrp_diffuse('EF HGRP Eye ComputeNPRDiffuse - Verified Equations');layout_shader_node_tree(eye_diffuse)
+        for tree in eyes:
+            eye_receipt.append(build_eye_matcap_branch(tree,layout_shader_node_tree,state,eye_diffuse,(punctual,states)))
+        for tree in eyes:
+            parameters=eye_parameters(tree)
+            instances=eye_material_instances((tree,));set_eye_controls(instances,parameters.use_matcap,parameters.use_eye_highlight,(0.,0.,0.),parameters.parallax_scale);set_eye_response_mix(instances,1.)
+        preserved=[item for item in preserved if item['group'] not in {tree.name for tree in eyes}]
+        check_eye_response()
     if skins:
-        punctual=build_skin_punctual('EF Compiled Skin Plain Additional Light');ggx=build_skin_ggx()
+        ggx=build_skin_ggx()
         for tree in skins:
             if tree in faces and '_HIGHLIGHT_MAP' in source_keywords(tree):attach_face_highlight(tree)
             skin_receipt.append(asdict(attach_skin_specular(tree,ggx)))
@@ -203,6 +210,7 @@ def main(args: argparse.Namespace) -> None:
     names,before,center,close,extent=built.names,built.geometry_before,built.center,built.close,built.extent
     main_light,point,spot=built.main_light,built.point_light,built.spot_light
     connected,skin_receipt,hair_receipt,eye_receipt=(built.details[k] for k in ('diffuse_groups','skin','hair','eyes'))
+    hair_additional_receipt: object = built.details['hair_additional_lights']
     face_receipt,anchor_receipt,preserved=(built.details[k] for k in ('face','face_anchor','preserved_families'))
     eye_branch_status,hair_branch_status=(built.details[k] for k in ('eye_branch_status','hair_branch_status'))
     args.output.mkdir(parents=True);renders=[];refresh()

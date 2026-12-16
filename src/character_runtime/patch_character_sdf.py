@@ -10,7 +10,7 @@ import bpy
 from mathutils import Matrix,Vector,Quaternion
 sys.dont_write_bytecode=True
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from character_node_graph import node,math_node
+from character_node_graph import INVERSE_VIEW_Z, node,math_node
 
 from character_weather_nodes import combine_vector,vector_math
 from character_sdf_nodes import build_face_sdf
@@ -46,7 +46,7 @@ def attach_sdf(tree: bpy.types.ShaderNodeTree, anchor: bpy.types.Object, shader_
     tree.links.new(surface,instance.inputs["Source Surface Normal"])
     instance.inputs["World Up"].default_value=(0.,0.,1.)
     tree.links.new(by_label(tree,"Artist global state - not game constants").outputs["Direction"],instance.inputs["Light Direction"])
-    camera=node(tree,"ShaderNodeVectorTransform","SDF explicit Blender camera frame","Face SDF Binding");camera.vector_type="VECTOR";camera.convert_from="CAMERA";camera.convert_to="WORLD";camera.inputs[0].default_value=(0,0,1);tree.links.new(camera.outputs[0],instance.inputs["Camera Direction"])
+    camera=node(tree,"ShaderNodeVectorTransform","SDF explicit Blender camera frame","Face SDF Binding");camera.vector_type="VECTOR";camera.convert_from="CAMERA";camera.convert_to="WORLD";camera.inputs[0].default_value=INVERSE_VIEW_Z;tree.links.new(camera.outputs[0],instance.inputs["Camera Direction"])
     for col,label in enumerate(("Face Right","Face Up","Face Forward")):
         basis=node(tree,"ShaderNodeCombineXYZ",label+" live anchor basis","Face SDF Anchor")
         for row in range(3):

@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "endfield_character_tools"
-version = "0.1.9"
+version = "0.1.10"
 name = "Endfield Character Tools"
 tagline = "Rig, appearance, outline, weather and postprocessing controls"
 maintainer = "Endfield Atlas Composer contributors"

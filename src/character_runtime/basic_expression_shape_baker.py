@@ -292,7 +292,9 @@ def _build_source_rig_data(
         rest_correction = source_matrix.inverted() @ blender_bone.matrix_local
         rest_reconstruction_error = _matrix_error(source_matrix @ rest_correction, blender_bone.matrix_local)
         pose_rest_error = _matrix_error(armature.pose.bones[name].matrix, blender_bone.matrix_local)
-        if position_error > BASE_POSITION_LIMIT_METERS or rotation_error > BASE_ROTATION_DOT_ERROR_LIMIT:
+        # Isolated non-deforming leaves can have a distinct expression pivot without moving any skin.
+        skin_path: bool = blender_bone.use_deform or bool(blender_bone.children)
+        if (skin_path and position_error > BASE_POSITION_LIMIT_METERS) or rotation_error > BASE_ROTATION_DOT_ERROR_LIMIT:
             raise ValueError(f"Source base-pose does not match its static Transform: bone={name}, base_position_m={position_error}, base_rotation_dot_error={rotation_error}")
         if rest_reconstruction_error > 1.0e-5 or pose_rest_error > 2.0e-5:
             raise ValueError(f"Per-bone rest correction does not reconstruct the imported identity rig: bone={name}, source_to_blender_K_error={rest_reconstruction_error}, pose_rest_error={pose_rest_error}")
@@ -304,6 +306,7 @@ def _build_source_rig_data(
             "avatar_tos_path": path,
             "blender_bone": name,
             "base_position_error_meters": position_error,
+            "position_affects_skin_hierarchy": skin_path,
             "base_rotation_dot_error": rotation_error,
             "source_to_blender_rest_head_error_meters": head_error,
             "source_to_blender_rest_correction_K": _matrix_json(rest_correction),

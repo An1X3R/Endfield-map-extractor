@@ -16,12 +16,11 @@ import struct
 import bpy
 
 from rebuild_character_materials import array_value, object_value, string_value, int_value, float_value, identity
-from character_shadow_alpha_nodes import alpha_clip, alpha_dither, multiply_clip_mask
+from character_shadow_alpha_nodes import ALPHA_MODIFIER as MODIFIER, alpha_clip, alpha_dither, multiply_clip_mask
 from character_material_profile import ShaderCompatibility, validate_shadow_alpha_compatibility
 
 
 Identity = tuple[str, int]
-MODIFIER = 'EF Source Caster Alpha'
 OPAQUE_FAMILIES = frozenset(('HGRP/CharacterNPR', 'HGRP/CharacterNPR_Skin', 'HGRP/CharacterNPR_Hair', 'HGRP/CharacterNPR_Eye', 'HGRP/CharacterNPR_OverlayShadow'))
 
 

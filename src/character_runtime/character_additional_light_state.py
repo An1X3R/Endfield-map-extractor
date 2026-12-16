@@ -14,6 +14,14 @@ class AdditionalLightSettings:
     visibility: float
 
 
+def bind_punctual_state(tree: bpy.types.ShaderNodeTree, light: bpy.types.Node, response: bpy.types.Node) -> None:
+    """Connect the shared light record without changing material-specific inputs."""
+    for target, source in (('Light Position', 'Position'), ('Light Axis', 'Toward Axis'), ('Light Color', 'Color')):
+        tree.links.new(light.outputs[source], response.inputs[target])
+    for label in ('Energy', 'Energy Scale', 'Range', 'Visibility', 'Enabled', 'Is Directional', 'Is Spot', 'Spot Size', 'Spot Blend'):
+        tree.links.new(light.outputs[label], response.inputs[label])
+
+
 def object_property_driver(socket: bpy.types.NodeSocket,light: bpy.types.Object,path: str) -> None:
     driver=socket.driver_add('default_value').driver
     driver.type='SCRIPTED';driver.expression='value'

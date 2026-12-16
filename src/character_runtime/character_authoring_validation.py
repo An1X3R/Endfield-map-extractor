@@ -71,6 +71,9 @@ def _signature_parts(tree: bpy.types.NodeTree) -> list[SignaturePart]:
                     payload = repr(value)
                 elif isinstance(value, bpy.types.ID):
                     payload = value.name_full
+                elif value is None and socket.type == 'OBJECT' and socket.is_linked:
+                    # Self Object resolves per receiver. The link is signed below.
+                    payload = 'LINKED_OBJECT'
                 else:
                     payload = repr(tuple(value))
             parts.append({'field': field, 'payload': payload})

@@ -1,4 +1,4 @@
-"""Exercise isotropic special-material lighting on a real exported Si character."""
+"""Exercise layered Standard direct lighting on a real exported Si character."""
 # ruff: noqa: E402
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[1] / 'src'),
 
 from blender_scene_materials import layout_shader_node_tree
 from character_late_materials import supported_standard_reason, _reachable_labels
+from character_node_graph import INVERSE_VIEW_Z
 from character_standard_lighting import attach_standard_main_light, LABEL
 from character_standard_additional_lights import (
     attach_standard_default_lights, StandardAdditionalSettings,
@@ -49,13 +50,21 @@ def main(blend: Path) -> None:
         camera.vector_type = 'VECTOR'
         camera.convert_from = 'CAMERA'
         camera.convert_to = 'WORLD'
-        camera.inputs[0].default_value = (0., 0., 1.)
+        camera.inputs[0].default_value = INVERSE_VIEW_Z
         record = attach_standard_main_light(tree, camera.outputs[0], (0., 0., 1.), 1., layout_shader_node_tree)
         attach_standard_default_lights(tree, kernel, states, settings, layout_shader_node_tree)
-        assert record['lighting_fidelity'] == 'host_isotropic_approximation'
-        assert record['unimplemented_specular_features'] == ['_ClearCoat', '_UseAnisotropy']
+        assert record['lighting_fidelity'] == 'source_layered_direct_terms'
+        assert record['direct_specular_features'] == ['_ClearCoat', '_UseAnisotropy']
+        assert record['unimplemented_specular_features'] == []
         main_node = by_label(tree, LABEL)
         assert main_node['lighting_fidelity'] == record['lighting_fidelity']
+        assert main_node.inputs['Coat Coverage'].links[0].from_socket.name == 'Red'
+        assert main_node.outputs['Coat Diffuse'].is_linked
+        for light in ('EF Fill Point', 'EF Fill Spot'):
+            local: bpy.types.Node = by_label(tree, 'Compiled Standard mode0 ' + light)
+            assert local.node_tree != kernel
+            for channel in ('Coat Normal', 'Coat F0', 'Coat Mask', 'Anisotropy Aspect', 'Anisotropy Tangent'):
+                assert local.inputs[channel].links[0].from_node == main_node, channel
         assert json.loads(main_node['unimplemented_specular_features']) == record['unimplemented_specular_features']
         assert before == tuple(str(tree[key]) for key in ('source_identity', 'source_floats', 'source_colors'))
         assert source_keywords(tree) == keywords
@@ -70,6 +79,8 @@ def main(blend: Path) -> None:
     assert all('NPR bus plus ordinary Standard GGX' not in active_labels(material) for material in materials)
     refresh_materials(materials)
     required = {'NPR bus plus ordinary Standard GGX', 'Compiled Standard ordinary specular',
+                'Clearcoat mask red', 'Source coat SpecRamp', 'Source anisotropic distribution',
+                'Layered clearcoat response', 'Local base plus coat', 'Shifted anisotropic lobe',
                 'Compiled Standard mode0 EF Fill Point', 'Compiled Standard mode0 EF Fill Spot'}
     for material in materials:
         assert required <= active_labels(material), material.name

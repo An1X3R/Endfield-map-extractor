@@ -9,11 +9,11 @@ from typing import TypeAlias
 import bpy
 
 from character_node_graph import color_mix, math_node, node
+from character_npr_nodes import LUMA_WEIGHTS, main_light_chroma
 
 RGB: TypeAlias = tuple[float, float, float]
 SurfaceScalar: TypeAlias = float | bpy.types.NodeSocket
 SURFACE_SECTION = "Current Skin Surface Color"
-LUMA_WEIGHTS: RGB = (0.2126729041337967, 0.7151522040367126, 0.07217500358819962)
 FACE_CHROMA_FACTOR = 1.2000000476837158
 
 
@@ -235,18 +235,8 @@ def build_face_mainlit_branch(
 
 
 def build_body_mainlit_chroma(tree: bpy.types.NodeTree, main_lit_color: bpy.types.NodeSocket) -> bpy.types.NodeSocket:
-    """Build the body variant's luminance-dependent chroma boost before its CP8 term."""
-    luminance = _luminance(tree, main_lit_color, "Native body main-lit luminance")
-    gray = _combine_gray(tree, luminance, "Native body main-lit grayscale")
-    over_mid = _clamp(tree, _scalar(tree, "SUBTRACT", luminance, 0.5, "Native body luminance above midpoint"), 0.0, 0.5, "Native body chroma control")
-    factor = _scalar(
-        tree,
-        "ADD",
-        _scalar(tree, "MULTIPLY", over_mid, over_mid, "Native body chroma control squared"),
-        1.0,
-        "Native body chroma factor",
-    )
-    return _vector_mix(tree, gray, main_lit_color, factor, "Native body main-lit chroma")
+    """Apply the shared highlight response before the body CP8 term."""
+    return main_light_chroma(tree, main_lit_color)
 
 
 def _validate_rgb_input(value: RGB, name: str) -> None:

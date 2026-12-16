@@ -6,6 +6,12 @@ from math import isfinite
 import bpy
 
 
+ALPHA_MODIFIER: str = "EF Source Caster Alpha"
+COVERAGE: str = "EF Caster Coverage"
+TRIANGLE: str = "ef_caster_triangle"
+WEIGHTS: str = "ef_caster_weights"
+
+
 def _number(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be numeric, got {type(value).__name__}")
@@ -73,6 +79,18 @@ def _node(
     return node
 
 
+def _captured_uv(tree: bpy.types.NodeTree, uv_layer: str, y: float) -> bpy.types.NodeSocket:
+    """Keep each required UV as an anonymous corner field across proxy subdivision."""
+    capture: bpy.types.Node = tree.nodes["Caster UVs"]
+    if uv_layer not in capture.capture_items:
+        uv: bpy.types.Node = _node(tree, "GeometryNodeInputNamedAttribute", f"Read {uv_layer}", -1750.0, y)
+        uv.data_type = "FLOAT_VECTOR"
+        uv.inputs["Name"].default_value = uv_layer
+        capture.capture_items.new("VECTOR", uv_layer)
+        tree.links.new(uv.outputs["Attribute"], capture.inputs[uv_layer])
+    return capture.outputs[uv_layer]
+
+
 def _alpha_graph(
     name: str,
     packed_image: bpy.types.Image,
@@ -95,21 +113,27 @@ def _alpha_graph(
     tree = bpy.data.node_groups.new(name, "GeometryNodeTree")
     tree.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
     tree.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
-    group_input = _node(tree, "NodeGroupInput", "Proxy mesh input", -1000.0, 420.0)
+    group_input = _node(tree, "NodeGroupInput", "Proxy mesh input", -1750.0, 420.0)
     group_output = _node(tree, "NodeGroupOutput", "Alpha-filtered proxy", 1100.0, 420.0)
 
-    subdivide = _node(tree, "GeometryNodeSubdivideMesh", "Subdivide before alpha sampling", -760.0, 420.0)
+    # Skinning is complete. Do not subdivide hundreds of spent deform groups.
+    capture: bpy.types.Node = _node(tree, "GeometryNodeCaptureAttribute", "Caster UVs", -1450.0, 420.0)
+    capture.name = "Caster UVs"
+    capture.domain = "CORNER"
+    capture.capture_items.clear()
+    tree.links.new(group_input.outputs["Geometry"], capture.inputs["Geometry"])
+    trim: bpy.types.Node = _node(tree, "GeometryNodeRemoveAttribute", "Drop proxy attributes", -1180.0, 420.0)
+    trim.pattern_mode = "WILDCARD"
+    trim.inputs["Name"].default_value = "*"
+    tree.links.new(capture.outputs["Geometry"], trim.inputs["Geometry"])
+    subdivide = _node(tree, "GeometryNodeSubdivideMesh", "Subdivide before alpha sampling", -900.0, 420.0)
     subdivide.inputs["Level"].default_value = subdivision_level
-    tree.links.new(group_input.outputs["Geometry"], subdivide.inputs["Mesh"])
-
-    uv = _node(tree, "GeometryNodeInputNamedAttribute", "Read source UV layer", -1000.0, 40.0)
-    uv.data_type = "FLOAT_VECTOR"
-    uv.inputs["Name"].default_value = uv_layer
+    tree.links.new(trim.outputs["Geometry"], subdivide.inputs["Mesh"])
 
     uv_scale_node = _node(tree, "ShaderNodeVectorMath", "Apply UV scale", -740.0, 40.0)
     uv_scale_node.operation = "MULTIPLY"
     uv_scale_node.inputs[0].default_value = (scale_x, scale_y, 1.0)
-    tree.links.new(uv.outputs["Attribute"], uv_scale_node.inputs[1])
+    tree.links.new(_captured_uv(tree, uv_layer, 100.0), uv_scale_node.inputs[1])
 
     uv_offset_node = _node(tree, "ShaderNodeVectorMath", "Apply UV offset", -500.0, 40.0)
     uv_offset_node.operation = "ADD"
@@ -191,13 +215,10 @@ def multiply_clip_mask(tree: bpy.types.NodeTree, packed_image: bpy.types.Image,
         raise ValueError(f"Existing caster clip alpha consumer is absent or ambiguous: {tree.name}")
     target = matches[0].inputs[0]
     alpha = target.links[0].from_socket
-    uv = _node(tree, "GeometryNodeInputNamedAttribute", "Read UV1 alpha mask coordinates", -1000.0, -500.0)
-    uv.data_type = "FLOAT_VECTOR"
-    uv.inputs["Name"].default_value = uv_layer
     scale = _node(tree, "ShaderNodeVectorMath", "Extra alpha mask source scale", -760.0, -500.0)
     scale.operation = "MULTIPLY"
     scale.inputs[1].default_value = (sx, sy, 1.0)
-    tree.links.new(uv.outputs["Attribute"], scale.inputs[0])
+    tree.links.new(_captured_uv(tree, uv_layer, -250.0), scale.inputs[0])
     offset = _node(tree, "ShaderNodeVectorMath", "Extra alpha mask source offset", -520.0, -500.0)
     offset.operation = "ADD"
     offset.inputs[1].default_value = (ox, oy, 0.0)
@@ -285,3 +306,169 @@ def alpha_dither(
     tree["coverage_formula"] = "sqrt(BaseMap.a * BaseColor.a)"
     tree["dither_semantics"] = "Stable per-face hash approximation; not native screen-pixel dithering"
     return tree
+
+
+def _fold_opaque_faces(tree: bpy.types.GeometryNodeTree) -> None:
+    """Keep a parent triangle exactly when none of its opacity samples were rejected."""
+    split, = (n for n in tree.nodes if n.bl_idname == "GeometryNodeSubdivideMesh")
+    delete, = (n for n in tree.nodes if n.bl_idname == "GeometryNodeDeleteGeometry")
+    source: bpy.types.NodeSocket = split.inputs["Mesh"].links[0].from_socket
+    tested: bpy.types.NodeSocket = delete.inputs["Geometry"].links[0].from_socket
+    removed: bpy.types.NodeSocket = delete.inputs["Selection"].links[0].from_socket
+    index: bpy.types.Node = _node(tree, "GeometryNodeInputIndex", "Original face", -1140., 880.)
+    parent: bpy.types.Node = _node(tree, "GeometryNodeCaptureAttribute", "Triangle ID", -930., 780.)
+    parent.domain = "FACE"
+    parent.capture_items.clear()
+    parent.capture_items.new("INT", "Parent")
+    tree.links.new(source, parent.inputs["Geometry"])
+    tree.links.new(index.outputs[0], parent.inputs["Parent"])
+    tree.links.new(parent.outputs["Geometry"], split.inputs["Mesh"])
+
+    # Resolve the dither index on the original sample domain, before joining either mesh.
+    child: bpy.types.Node = _node(tree, "GeometryNodeCaptureAttribute", "Opacity decisions", 790., 460.)
+    child.domain = "FACE"
+    child.capture_items.clear()
+    child.capture_items.new("BOOLEAN", "Child")
+    child.capture_items.new("BOOLEAN", "Rejected")
+    child.inputs["Child"].default_value = True
+    tree.links.new(tested, child.inputs["Geometry"])
+    tree.links.new(removed, child.inputs["Rejected"])
+    both: bpy.types.Node = _node(tree, "GeometryNodeJoinGeometry", "Triangles and samples", 1030., 850.)
+    tree.links.new(parent.outputs["Geometry"], both.inputs["Geometry"])
+    tree.links.new(child.outputs["Geometry"], both.inputs["Geometry"])
+    count: bpy.types.Node = _node(tree, "GeometryNodeAccumulateField", "Holes per triangle", 1030., 360.)
+    count.domain = "FACE"
+    count.data_type = "INT"
+    tree.links.new(parent.outputs["Parent"], count.inputs["Group ID"])
+    tree.links.new(child.outputs["Rejected"], count.inputs["Value"])
+    # A parent with holes needs its surviving children. An intact one needs only itself.
+    discard: bpy.types.Node = _node(tree, "FunctionNodeBooleanMath", "Redundant subdivision or parent", 1260., 380.)
+    discard.operation = "XOR"
+    tree.links.new(count.outputs["Total"], discard.inputs[0])
+    tree.links.new(child.outputs["Child"], discard.inputs[1])
+    reject: bpy.types.Node = _node(tree, "FunctionNodeBooleanMath", "Discard including holes", 1480., 310.)
+    reject.operation = "OR"
+    tree.links.new(discard.outputs[0], reject.inputs[0])
+    tree.links.new(child.outputs["Rejected"], reject.inputs[1])
+    tree.links.new(both.outputs["Geometry"], delete.inputs["Geometry"])
+    tree.links.new(reject.outputs[0], delete.inputs["Selection"])
+    delete.location = (1700., 760.)
+
+
+def _triangle_fields(tree: bpy.types.GeometryNodeTree) -> None:
+    """Interpolate corner basis vectors with the same subdivision as the opacity UVs."""
+    capture: bpy.types.Node = tree.nodes["Caster UVs"]
+    index: bpy.types.Node = _node(tree, "GeometryNodeInputIndex", "Source loop", -2840., -680.)
+    face: bpy.types.Node = _node(tree, "GeometryNodeFaceOfCorner", "Triangle and local corner", -2640., -680.)
+    tree.links.new(index.outputs[0], face.inputs["Corner Index"])
+    ids: bpy.types.Node = _node(tree, "ShaderNodeCombineXYZ", "Source point indices", -1870., -680.)
+    basis: bpy.types.Node = _node(tree, "ShaderNodeCombineXYZ", "Corner basis", -1870., -1020.)
+    for i in range(3):
+        y: float = -680. - 260. * i
+        corner: bpy.types.Node = _node(tree, "GeometryNodeCornersOfFace", f"Corner {i}", -2400., y)
+        tree.links.new(face.outputs["Face Index"], corner.inputs["Face Index"])
+        corner.inputs["Sort Index"].default_value = i
+        vertex: bpy.types.Node = _node(tree, "GeometryNodeVertexOfCorner", f"Point {i}", -2190., y)
+        tree.links.new(corner.outputs["Corner Index"], vertex.inputs["Corner Index"])
+        tree.links.new(vertex.outputs["Vertex Index"], ids.inputs[i])
+        weight: bpy.types.Node = _node(tree, "ShaderNodeMath", f"Basis {i}", -2190., y - 820.)
+        weight.operation = "COMPARE"
+        tree.links.new(face.outputs["Index in Face"], weight.inputs[0])
+        weight.inputs[1].default_value = i
+        weight.inputs[2].default_value = 0.01
+        tree.links.new(weight.outputs[0], basis.inputs[i])
+
+    # Any incident triangle gives the same position at an edge. Never average its point IDs.
+    first: bpy.types.Node = _node(tree, "GeometryNodeCornersOfVertex", "One surviving corner", 1620., -240.)
+    tree.links.new(index.outputs[0], first.inputs["Vertex Index"])
+    output, = (n for n in tree.nodes if n.type == "GROUP_OUTPUT" and n.is_active_output)
+    geometry: bpy.types.NodeSocket = output.inputs["Geometry"].links[0].from_socket
+    for column, (key, vector) in enumerate(((TRIANGLE, ids), (WEIGHTS, basis))):
+        capture.capture_items.new("VECTOR", key)
+        tree.links.new(vector.outputs[0], capture.inputs[key])
+        x: float = 1920. + 240. * column
+        select: bpy.types.Node = _node(tree, "GeometryNodeFieldAtIndex", key, x, -40.)
+        select.data_type = "FLOAT_VECTOR"
+        select.domain = "CORNER"
+        tree.links.new(first.outputs["Corner Index"], select.inputs["Index"])
+        tree.links.new(capture.outputs[key], select.inputs["Value"])
+        store: bpy.types.Node = _node(tree, "GeometryNodeStoreNamedAttribute", key, x, 420.)
+        store.domain = "POINT"
+        store.data_type = "FLOAT_VECTOR"
+        store.inputs["Name"].default_value = key
+        tree.links.new(geometry, store.inputs["Geometry"])
+        tree.links.new(select.outputs["Value"], store.inputs["Value"])
+        geometry = store.outputs[0]
+    tree.links.new(geometry, output.inputs["Geometry"])
+    output.location = (2420., 420.)
+
+
+def _components(tree: bpy.types.GeometryNodeTree, key: str, y: float) -> bpy.types.Node:
+    field: bpy.types.Node = _node(tree, "GeometryNodeInputNamedAttribute", key, -1150., y)
+    field.data_type = "FLOAT_VECTOR"
+    field.inputs["Name"].default_value = key
+    axes: bpy.types.Node = _node(tree, "ShaderNodeSeparateXYZ", key, -920., y)
+    tree.links.new(field.outputs["Attribute"], axes.inputs[0])
+    return axes
+
+
+def _posed_coverage(holder: bpy.types.Object) -> bpy.types.GeometryNodeTree:
+    """Move the surviving samples from the current deformed mesh, in proxy space."""
+    tree: bpy.types.GeometryNodeTree = bpy.data.node_groups.new("EF Posed Alpha Caster", "GeometryNodeTree")
+    for io in ("INPUT", "OUTPUT"):
+        tree.interface.new_socket(name="Geometry", in_out=io, socket_type="NodeSocketGeometry")
+    source: bpy.types.Node = _node(tree, "NodeGroupInput", "Skinned triangle mesh", -1150., 340.)
+    positions: bpy.types.Node = _node(tree, "GeometryNodeInputPosition", "Deformed positions", -1150., 140.)
+    ids: bpy.types.Node = _components(tree, TRIANGLE, -80.)
+    weights: bpy.types.Node = _components(tree, WEIGHTS, -350.)
+    sums: list[bpy.types.NodeSocket] = []
+    for i in range(3):
+        y: float = 340. - i * 350.
+        point: bpy.types.Node = _node(tree, "GeometryNodeSampleIndex", f"Posed point {i}", -640., y)
+        point.domain = "POINT"
+        point.data_type = "FLOAT_VECTOR"
+        tree.links.new(source.outputs["Geometry"], point.inputs["Geometry"])
+        tree.links.new(positions.outputs[0], point.inputs["Value"])
+        tree.links.new(ids.outputs[i], point.inputs["Index"])
+        term: bpy.types.Node = _node(tree, "ShaderNodeVectorMath", f"Weighted point {i}", -390. + i * 200., y)
+        term.operation = "MULTIPLY_ADD"
+        tree.links.new(point.outputs["Value"], term.inputs[0])
+        tree.links.new(weights.outputs[i], term.inputs[1])
+        if sums:
+            tree.links.new(sums[-1], term.inputs[2])
+        else:
+            term.inputs[2].default_value = (0., 0., 0.)
+        sums.append(term.outputs[0])
+    info: bpy.types.Node = _node(tree, "GeometryNodeObjectInfo", "Live opacity coverage", 0., 380.)
+    info.transform_space = "ORIGINAL"
+    info.inputs["Object"].default_value = holder
+    move: bpy.types.Node = _node(tree, "GeometryNodeSetPosition", "Follow posed mesh", 260., 320.)
+    tree.links.new(info.outputs["Geometry"], move.inputs["Geometry"])
+    tree.links.new(sums[-1], move.inputs["Position"])
+    output: bpy.types.Node = _node(tree, "NodeGroupOutput", "Alpha caster", 510., 320.)
+    tree.links.new(move.outputs[0], output.inputs[0])
+    return tree
+
+
+def share_alpha_topology(caster: bpy.types.Object, targets: bpy.types.Collection) -> None:
+    """Separate UV-only work from skinning on triangle proxies. No baked textures or poses."""
+    alpha: bpy.types.Modifier | None = caster.modifiers.get(ALPHA_MODIFIER)
+    if alpha is None:
+        return
+    if not isinstance(alpha, bpy.types.NodesModifier) or alpha.node_group is None:
+        raise ValueError(f"Missing caster alpha kernel: {caster.name}/{ALPHA_MODIFIER}")
+    mesh: bpy.types.Mesh = caster.data
+    coverage: bpy.types.GeometryNodeTree = alpha.node_group
+    if not coverage["subdivision_level"] or len(mesh.loops) != 3 * len(mesh.polygons) or len(mesh.vertices) >= 2 ** 24:
+        return
+    _fold_opaque_faces(coverage)
+    _triangle_fields(coverage)
+    coverage["shadow_stage"] = COVERAGE
+    holder: bpy.types.Object = bpy.data.objects.new("EF Coverage " + caster.name, mesh)
+    targets.objects.link(holder)
+    holder.hide_render = True
+    holder.hide_select = True
+    holder.hide_set(True)
+    holder.modifiers.new(COVERAGE, "NODES").node_group = coverage
+    alpha.node_group = _posed_coverage(holder)
+    alpha.node_group["alpha_mode"] = coverage["alpha_mode"]

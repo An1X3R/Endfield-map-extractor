@@ -51,7 +51,8 @@ from character_vfx_vertex_offset import (
     install_vertex_offsets, verify_offset_surface_bindings, verify_vertex_offsets,
 )
 from character_skin_ramped_light import build_body_skin_ramped_light, build_face_skin_ramped_light
-from attach_character_live_shadows import make_proxy_collection, attach_live_shadows
+from attach_character_live_shadows import make_proxy_collection, attach_live_shadows, source_groups
+from character_fur_transmission import FUR_LIGHTING
 from character_shadow_proxy_alpha import read_shadow_alpha_evidence, attach_shadow_proxy_alpha
 from review_character_live_shadows import shadow_fields, field_summary
 from character_late_materials import attach_supported_late_materials
@@ -429,7 +430,11 @@ def attach_source_shadows(args: argparse.Namespace) -> dict[str, object]:
     low = Vector(tuple(min(point[axis] for point in points) for axis in range(3)))
     high = Vector(tuple(max(point[axis] for point in points) for axis in range(3)))
     extent = max(high - low)
-    receivers = attach_live_shadows(objects, sun, collection, casters, .003, extent * 8., 0)
+    # Expanded shells retain skinning but have no renderer ID. They receive shadows without casting twice.
+    shells: tuple[bpy.types.Object, ...] = tuple(
+        obj for obj in bpy.context.scene.objects if obj.type == 'MESH' and 'source_fur_shell' in obj
+        and any(tree.get(FUR_LIGHTING) for tree in source_groups(obj)))
+    receivers = attach_live_shadows((*objects, *shells), sun, collection, casters, .003, extent * 8., 0)
     refresh()
     fields = shadow_fields(receivers)
     path = args.output_dir / 'caster_selection.json'
@@ -552,6 +557,10 @@ def main(args: argparse.Namespace) -> None:
         standard_snow = {'status': 'not_requested', 'groups': []}
         skin_rain = {'status': 'not_requested', 'bindings': []}
         hair_fur_snow = {'status': 'not_requested', 'groups': []}
+    directional_rim: tuple[str, ...] = ()
+    if variant_options is None:
+        from character_directional_rim import attach_directional_rims
+        directional_rim = attach_directional_rims(layout_shader_node_tree)
     prepared_variant_weather = attach_full_response_simple_weather(bpy.context.scene, variant_options) if variant_options is not None else []
     mark = time.perf_counter()
     if appearance_options is not None and appearance_options.fur != 'existing':
@@ -573,7 +582,17 @@ def main(args: argparse.Namespace) -> None:
     stage_times['shader_layout'] += time.perf_counter() - mark
     mark = time.perf_counter()
     shadows = attach_source_shadows(args)
+    for tree in bpy.data.node_groups:
+        if 'shadow_stage' in tree or 'shadow_attributes' in tree:
+            arrange_tree(tree)
     stage_times['source_live_shadow_bridge'] = time.perf_counter() - mark
+    mark = time.perf_counter()
+    if variant_options is None:
+        from character_live_uniforms import bind_live_inputs
+        for tree in bind_live_inputs(bpy.context.scene, hgrp.main_light, hgrp.point_light, hgrp.spot_light, weather_controls):
+            layout_shader_node_tree(tree)
+        flush_layouts()
+    stage_times['shader_live_inputs'] = time.perf_counter() - mark
     # Match the delivered final sample's camera and default engine settings.
     center = Vector(shadows['center'])
     extent = float(shadows['extent']) * 1.15
@@ -621,6 +640,14 @@ def main(args: argparse.Namespace) -> None:
         shadows['source_visibility'] = {name: [bpy.data.objects[name].hide_render,
             bpy.data.objects[name].hide_viewport, bpy.data.objects[name].hide_get()]
             for name in shadows['source_visibility']}
+    if variant_options is None:
+        from character_live_tangents import install_live_tangents
+        from character_live_uniforms import install_light_channels
+        mark = time.perf_counter()
+        install_light_channels(bpy.context.scene)
+        install_live_tangents(bpy.context.scene, arrange_tree)
+        refresh()
+        stage_times['live_surface_fields'] = time.perf_counter() - mark
     output = args.output_dir / 'character.blend'
     if authoring is not None:
         from character_authoring_validation import invariants_with_material_digest, material_signature_details
@@ -657,7 +684,10 @@ def main(args: argparse.Namespace) -> None:
     source_hashes.update({str(Path(__file__).parent/name): file_hash(Path(__file__).parent/name)
                          for name in ('character_emotion_atlas.py', 'character_expression_material_controls.py',
                                       'character_authoring_workspace.py', 'character_material_authoring.py',
-                                      'character_shader_uniforms.py',
+                                      'character_shader_uniforms.py', 'character_live_uniforms.py',
+                                      'character_directional_rim.py',
+                                      'character_fill_fields.py', 'character_live_shadow_nodes.py',
+                                      'character_live_tangents.py', 'character_tangent_fields.py',
                                       'character_rig_authoring.py', 'character_viewport_preview.py',
                                       'character_rig_panel.py', 'character_rig_ik.py', 'character_weather_panel.py')})
     if material_variant is not None:
@@ -690,7 +720,8 @@ def main(args: argparse.Namespace) -> None:
               'source_materials': len(packet.materials), 'actual_shader_families': sorted({source.shader for source in packet.materials}),
               'material_support': {'visible_supported': [{'identity': source.identity, 'shader': source.shader} for source in packet.materials if source.identity in packet.visible_materials and source.identity in materials.groups],
                                    'inactive_unsupported': [{'identity': source.identity, 'shader': source.shader, 'status': 'archived_unsupported_shader'} for source in packet.materials if source.shader not in SUPPORTED_SHADERS]},
-              'material_bindings': materials.renderer_rows, 'hgrp': dict(hgrp.details), 'special_lights': modes,
+              'material_bindings': materials.renderer_rows, 'hgrp': {**hgrp.details, 'directional_rim': directional_rim},
+              'special_lights': modes,
               'vertex_offsets': vertex_offsets, 'vertex_offset_validation': vertex_offset_validation,
               'late_materials': late_materials,
               'skipped_optional_resources': [json.loads(tree['skipped_optional_resource'])
@@ -711,7 +742,7 @@ def main(args: argparse.Namespace) -> None:
               'limits': ['Build-only receipt does not establish successful saved-file reopen or rendered fidelity.',
                          'Frozen mathematical kernels, constructor state and explicit preview frames do not equal native game runtime captures.',
                          'GN vertex-ray shadows and face-domain alpha dither remain explicit host approximations.',
-                         'Hair mode0 Point/Spot is wired only for supported source variants; other Hair modes/keywords, Eye/Fur, live cookie projection and native area-light descriptors remain unimplemented.']}
+                         'Point/Spot mode0 covers supported Skin, Standard, Hair, Eye and ordinary Fur variants. Eye uses explicit shadow weight and unoccluded light records. Other light modes, live cookies and native area descriptors remain incomplete.']}
     if material_variant is not None:
         report['material_variant'] = material_variant
     if appearance_report is not None:

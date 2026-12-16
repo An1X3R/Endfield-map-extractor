@@ -21,7 +21,7 @@ from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from character_windows_paths import extended_path, io_path
-from character_node_graph import node, math_node, color_mix, input_socket
+from character_node_graph import node, math_node, color_mix, input_socket, orient_backfaces, packed_tangent_rgb
 from character_npr_nodes import ArtistLighting, make_artist_lighting, apply_diffuse_response
 from character_npr_vfx import (
     CHARACTER_VFX_SHADER, MESH_EFFECT_SHADERS, UNSUPPORTED_CHARACTER_VFX_RENDERER_FLAGS,
@@ -577,23 +577,10 @@ def decode_normal(tree: bpy.types.NodeTree, sample: bpy.types.Node, strength: bp
     channels = node(tree, "ShaderNodeSeparateColor", label + " RG / BA", section)
     tree.links.new(sample.outputs["Color"], channels.inputs[0])
     red = math_node(tree, "MULTIPLY", channels.outputs["Red"], sample.outputs["Alpha"], "Unity R times A", section) if multiply_alpha else channels.outputs["Red"]
-    components = [math_node(tree, "SUBTRACT", math_node(tree, "MULTIPLY", channel, 2.0, "2 * packed channel", section), 1.0, "Signed tangent channel", section) for channel in (red, channels.outputs["Green"])]
-    if not multiply_alpha:
-        components = [math_node(tree, "MULTIPLY", component, strength, "Hair RG strength before Z", section) for component in components]
-    xx = math_node(tree, "MULTIPLY", components[0], components[0], "X squared", section)
-    yy = math_node(tree, "MULTIPLY", components[1], components[1], "Y squared", section)
-    xy = math_node(tree, "ADD", xx, yy, "X squared + Y squared", section)
-    remaining = math_node(tree, "MAXIMUM", math_node(tree, "SUBTRACT", 1.0, xy, "1 - X squared - Y squared", section), 0.0, "Clamp nonnegative Z squared", section)
-    z = math_node(tree, "SQRT", remaining, 0.0, "Reconstruct positive Z", section)
-    if multiply_alpha:
-        components = [math_node(tree, "MULTIPLY", component, strength, "Unity strength after Z", section) for component in components]
-    combine = node(tree, "ShaderNodeCombineColor", "Encoded reconstructed tangent normal", section)
-    for index, component in enumerate((*components, z)):
-        encoded = math_node(tree, "ADD", math_node(tree, "MULTIPLY", component, 0.5, "Encode signed normal", section), 0.5, "Normal to RGB", section)
-        tree.links.new(encoded, combine.inputs[index])
+    encoded = packed_tangent_rgb(tree, red, channels.outputs["Green"], strength, section)
     normal = node(tree, "ShaderNodeNormalMap", "Shared Eevee / Cycles tangent normal", section)
     normal.uv_map = "UV0"
-    tree.links.new(combine.outputs[0], normal.inputs["Color"])
+    tree.links.new(encoded, normal.inputs["Color"])
     return normal.outputs[0]
 
 
@@ -976,6 +963,12 @@ def material_group(source: MaterialSource, packet: SourcePacket, environment: bp
                 tree["source_null_normal_default"] = json.dumps({"slot": normal_slot, "default": "bump", "evidence": "Exact material-referenced Shader property TypeTree", "scope": "Neutral source default, not a replacement for a missing non-null texture"}, sort_keys=True)
             else:
                 raise ValueError(f"Enabled source normal texture missing or default unverified: material={source.identity}, slot={normal_slot}")
+        if (family in {"CharacterNPR", "CharacterNPR_Hair", "CharacterNPR_Skin", "CharacterNPR_Eye"}
+                and source.floats.get("_Cull") in (0.0, 1.0) and source.floats.get("_BackFaceNormalFlip")):
+            normal_input: bpy.types.NodeSocket = bsdf.inputs["Normal"]
+            front: bpy.types.NodeSocket = (normal_input.links[0].from_socket if normal_input.is_linked else
+                node(tree, "ShaderNodeNewGeometry", "Unmapped source surface", "Source Surface Channels").outputs["Normal"])
+            tree.links.new(orient_backfaces(tree, front, source_float(source, "_BackFaceNormalFlip")), normal_input)
         if "_EMISSION" in source.keywords:
             emission_sample = samples.get("_EmissionMap")
             if emission_sample is not None:
@@ -1035,7 +1028,7 @@ def material_group(source: MaterialSource, packet: SourcePacket, environment: bp
             raise ValueError(f"Unsupported source surface type: {source.identity}")
         alpha = math_node(tree, "MULTIPLY", alpha, entry.outputs["Approx Pass Opacity"], "Editable surface coverage", "Source Alpha Rules")
         tree.links.new(alpha, output.inputs["Coverage"])
-        lit_shader = apply_diffuse_response(tree, source.shader, source.floats, samples, color, bsdf, lighting, source.null_texture_defaults)
+        lit_shader = apply_diffuse_response(tree, source.shader, source.keywords, source.floats, samples, color, bsdf, lighting, source.null_texture_defaults)
         from character_special_vfx import attach_special_vfx, source_from_material, MissingSpecialVfxTextureError
         try:
             special_source = source_from_material(source, samples)
@@ -1178,7 +1171,7 @@ def geometry_signature(objects: Sequence[bpy.types.Object]) -> dict[str, tuple[i
 def bind_sources(packet: SourcePacket, groups: Mapping[Identity, bpy.types.ShaderNodeTree], skipped_material_passes: Mapping[Identity, dict[str, object]], skipped_effect_renderers: Mapping[Identity, dict[str, object]], layout: Callable[[bpy.types.NodeTree], None]) -> tuple[list[dict[str, object]], tuple[bpy.types.Object, ...]]:
     sources = {source.identity: source for source in packet.materials}
     renderer_map = {identity(renderer["object"], "renderer.object"): renderer for renderer in packet.renderers}
-    stacks: dict[tuple[Identity, ...], bpy.types.Material] = {}
+    stacks: dict[tuple[tuple[Identity, ...], bool], bpy.types.Material] = {}
     rows: list[dict[str, object]] = []
     bound: list[bpy.types.Object] = []
     for decision in packet.selection:
@@ -1245,16 +1238,28 @@ def bind_sources(packet: SourcePacket, groups: Mapping[Identity, bpy.types.Shade
                 if (layer is None or not layer.data or len(layer.data) != len(obj.data.loops)
                         or any(not math.isfinite(value) for corner in layer.data for value in corner.uv)):
                     raise ValueError(f"Special VFX main UV2 requires actual finite imported UV1: object={name}, material={ref}")
+        # Keep layered cutouts separate from single-slot cards sharing the same source.
+        # Batching them together in EEVEE can bleed dark fragments through the front layer.
+        layered_cutout: bool = (
+            submesh_count > 1 and len(refs) == submesh_count
+            and all("source_uv2_alpha_mask" in groups[ref] and "source_alpha_test_feature" in groups[ref]
+                    for ref in bound_refs)
+            and len({source_float(sources[ref], "_AlphaClipThreshold") for ref in bound_refs}) > 1
+        )
         bound_stacks: list[list[list[str | int]]] = []
         for index in range(submesh_count):
             source_slot_refs = refs[index:] if index == submesh_count - 1 else (refs[index],)
             slot_refs = tuple(ref for ref in source_slot_refs if ref not in skipped_material_passes)
             if not slot_refs:
                 raise ValueError(f"Optional material-pass filtering removed a required source submesh: renderer={renderer_key}, submesh={index}")
-            if slot_refs not in stacks:
-                stacks[slot_refs] = surface_stack(tuple(sources[ref] for ref in slot_refs), groups, layout)
+            stack_key: tuple[tuple[Identity, ...], bool] = (slot_refs, layered_cutout)
+            if stack_key not in stacks:
+                material: bpy.types.Material = surface_stack(tuple(sources[ref] for ref in slot_refs), groups, layout)
+                if layered_cutout:
+                    material.use_transparency_overlap = True
+                stacks[stack_key] = material
             obj.material_slots[index].link = "OBJECT"
-            obj.material_slots[index].material = stacks[slot_refs]
+            obj.material_slots[index].material = stacks[stack_key]
             bound_stacks.append([list(ref) for ref in slot_refs])
         renderer_skips = [skipped_material_passes[ref] for ref in dict.fromkeys(refs) if ref in skipped_material_passes]
         composition = "Single-surface approximation preserving native material order; extra materials apply to final source submesh"

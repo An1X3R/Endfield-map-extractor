@@ -92,6 +92,7 @@ def apply_material_variant(scene: bpy.types.Scene, options: CharacterMaterialOpt
     """Apply the selected surface and lighting composition without rebuilding rigs."""
     if options.mode != 'simplified':
         raise ValueError('Material variant composition requires simplified mode')
+    from character_weather_panel import WEATHER_CONTROLLER, WEATHER_EQUATIONS, weather_groups
     rows: list[dict[str, object]] = []
     limits: list[str] = []
     weather_rows = list(prepared_weather)
@@ -124,8 +125,9 @@ def apply_material_variant(scene: bpy.types.Scene, options: CharacterMaterialOpt
         limits.append('Full lighting retains the existing mathematical kernels; only the authoring interface is simplified.')
         if options.weather.quality == 'full' and options.weather.effects:
             from character_simple_full_weather import FullWeatherOptions, bind_curve_weather, filtered_weather_controls
-            from character_weather_panel import weather_groups
-            sources = {tree.as_pointer(): tree for material in source_materials(scene) for tree in weather_groups(material)}
+            sources = {tree.as_pointer(): tree for material in source_materials(scene)
+                       for controls in weather_groups(material)
+                       for tree in (controls.get(WEATHER_EQUATIONS, controls),)}
             replacements = {pointer: filtered_weather_controls(tree, FullWeatherOptions(options.weather.effects))
                             for pointer, tree in sources.items()}
             bind_curve_weather(scene, replacements)
@@ -147,6 +149,8 @@ def apply_material_variant(scene: bpy.types.Scene, options: CharacterMaterialOpt
     for material in source_materials(scene):
         if material.get('endfield_simple_material'):
             layout_simple_character_material(material)
+        if WEATHER_CONTROLLER in material:
+            del material[WEATHER_CONTROLLER]
         material['endfield_material_options'] = options.canonical_json()
     materials = source_materials(scene)
     uniforms = migrate_shader_uniforms(materials, tuple(scene.objects), scene)

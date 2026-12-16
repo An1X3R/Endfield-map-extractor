@@ -1,10 +1,4 @@
-"""Current mapped Standard main-light GGX, separate from additive Silk lobes.
-
-The no-special-specular and nonadvanced Silk ForwardLit programs use identical
-isotropic arithmetic. Shared Skin arithmetic is reused only for that proven
-subexpression. Full Diffuse is the source lighting weight, not NPR Color or the
-raw directional-light RGB. Host camera/up and CP13 remain explicit inputs.
-"""
+"""Standard direct lighting with shared isotropic terms and keyword-selected material layers."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -13,9 +7,11 @@ import math
 
 import bpy
 
+from character_fur_transmission import FUR_LIGHTING
 from character_node_graph import node, math_node, color_mix
 from character_weather_nodes import scalar_mix, combine_vector
 from character_skin_specular import build_skin_ggx
+from character_standard_layers import anisotropy, clearcoat, number as _number
 from patch_character_hgrp import by_label, source_keywords
 
 Scalar = bpy.types.NodeSocket | float
@@ -55,29 +51,37 @@ def _main_tree(name: str) -> tuple[bpy.types.ShaderNodeTree, bpy.types.Node, bpy
     return tree, entry, output, ggx
 
 
-def _source_f0(tree: bpy.types.ShaderNodeTree, entry: bpy.types.Node) -> bpy.types.NodeSocket:
-    dielectric = math_node(tree, 'MULTIPLY', .04, entry.outputs['Specular Level'], 'Source dielectric F0', SECTION)
+def _source_f0(tree: bpy.types.ShaderNodeTree, entry: bpy.types.Node, level: bpy.types.NodeSocket) -> bpy.types.NodeSocket:
+    dielectric = math_node(tree, 'MULTIPLY', .04, level, 'Source dielectric F0', SECTION)
     return color_mix(tree, 'MIX', entry.outputs['Metallic'], dielectric, entry.outputs['Specular Albedo'], 'Source metallic F0', SECTION)
 
 
-def _finish_main_term(tree: bpy.types.ShaderNodeTree, entry: bpy.types.Node, output: bpy.types.Node,
-    ggx: bpy.types.Node, specular_color: bpy.types.NodeSocket) -> None:
+def _main_weight(tree: bpy.types.ShaderNodeTree, entry: bpy.types.Node) -> bpy.types.NodeSocket:
     half_cast = math_node(tree, 'ADD', .5, math_node(tree, 'MULTIPLY', .5, entry.outputs['Cast Blend'], 'Half cast blend', SECTION), 'Source specular cast weight', SECTION)
     weight = math_node(tree, 'MULTIPLY', half_cast, entry.outputs['Ambient Diffuse Intensity'], 'Source ambient specular weight', SECTION)
-    weight = math_node(tree, 'MULTIPLY', weight, entry.outputs['CP13 W'], 'Explicit CP13 W scale', SECTION)
-    weight = math_node(tree, 'MULTIPLY', weight, ggx.outputs['GGX'], 'Source ordinary GGX weight', SECTION)
-    lit = color_mix(tree, 'MULTIPLY', 1., specular_color, entry.outputs['Full Diffuse'], 'Specular times source Full Diffuse', SECTION)
+    return math_node(tree, 'MULTIPLY', weight, entry.outputs['CP13 W'], 'Explicit CP13 W scale', SECTION)
+
+
+def _write_main(tree: bpy.types.ShaderNodeTree, entry: bpy.types.Node, output: bpy.types.Node,
+                ggx: bpy.types.Node, specular_color: bpy.types.NodeSocket, response: bpy.types.NodeSocket,
+                weight: bpy.types.NodeSocket) -> None:
+    lit = color_mix(tree, 'MULTIPLY', 1., response, entry.outputs['Full Diffuse'], 'Specular times source Full Diffuse', SECTION)
     contribution = color_mix(tree, 'MULTIPLY', 1., lit, weight, 'Compiled Standard ordinary specular', SECTION)
     for socket, label in ((contribution, 'Ordinary Specular'), (specular_color, 'Specular Color'), (ggx.outputs['GGX'], 'GGX')):
         tree.links.new(socket, output.inputs[label])
 
 
-def build_standard_mapped_main_light(name: str, spec_ramp: bpy.types.Image) -> bpy.types.ShaderNodeTree:
-    """Build only isotropic direct specular; preserve source colors and opacity."""
+def _finish_main_term(tree: bpy.types.ShaderNodeTree, entry: bpy.types.Node, output: bpy.types.Node,
+    ggx: bpy.types.Node, specular_color: bpy.types.NodeSocket) -> None:
+    weight = math_node(tree, 'MULTIPLY', _main_weight(tree, entry), ggx.outputs['GGX'], 'Source ordinary GGX weight', SECTION)
+    _write_main(tree, entry, output, ggx, specular_color, specular_color, weight)
+
+
+def _map_specular(tree: bpy.types.ShaderNodeTree, entry: bpy.types.Node, output: bpy.types.Node,
+                  ggx: bpy.types.Node, f0: bpy.types.NodeSocket, spec_ramp: bpy.types.Image) -> bpy.types.NodeSocket:
     # Access initializes a packed image that was not sampled before reopening.
     if spec_ramp.packed_file is None or len(spec_ramp.pixels) == 0:
         raise ValueError('Standard main light requires packed SpecRamp pixels')
-    tree, entry, output, ggx = _main_tree(name)
     tree.interface.new_socket(name='Iridescent Mode', in_out='INPUT', socket_type='NodeSocketFloat')
     for label in ('Ramp U', 'Ramp V'):
         tree.interface.new_socket(name=label, in_out='OUTPUT', socket_type='NodeSocketFloat')
@@ -94,10 +98,16 @@ def build_standard_mapped_main_light(name: str, spec_ramp: bpy.types.Image) -> b
     sample.extension = 'EXTEND'
     sample.interpolation = 'Linear'
     tree.links.new(combine_vector(tree, (ramp_u, ramp_v, 0.), 'SpecRamp coordinates'), sample.inputs['Vector'])
-    mapped = color_mix(tree, 'MULTIPLY', 1., _source_f0(tree, entry), sample.outputs['Color'], 'Source F0 times SpecRamp RGB', SECTION)
-    _finish_main_term(tree, entry, output, ggx, mapped)
     for socket, label in ((ramp_u, 'Ramp U'), (ramp_v, 'Ramp V')):
         tree.links.new(socket, output.inputs[label])
+    return color_mix(tree, 'MULTIPLY', 1., f0, sample.outputs['Color'], 'Source F0 times SpecRamp RGB', SECTION)
+
+
+def build_standard_mapped_main_light(name: str, spec_ramp: bpy.types.Image) -> bpy.types.ShaderNodeTree:
+    """Build only isotropic direct specular; preserve source colors and opacity."""
+    tree, entry, output, ggx = _main_tree(name)
+    mapped = _map_specular(tree, entry, output, ggx, _source_f0(tree, entry, entry.outputs['Specular Level']), spec_ramp)
+    _finish_main_term(tree, entry, output, ggx, mapped)
     tree['source_scope'] = 'Current Standard ForwardLit mapped normal/metal-gloss/spec-ramp isotropic main term, including shared ordinary Silk term; no special anisotropy/clearcoat/fur/pantyhose.'
     tree['sampling_boundary'] = 'Blender linear image filtering is shared-engine; explicit SampleLevel(0) is not independently controlled in Blender.'
     return tree
@@ -106,16 +116,37 @@ def build_standard_mapped_main_light(name: str, spec_ramp: bpy.types.Image) -> b
 def build_standard_no_spec_ramp_main_light(name: str) -> bpy.types.ShaderNodeTree:
     """Current no-SpecRamp branch uses F0 directly, not a fabricated white map."""
     tree, entry, output, ggx = _main_tree(name)
-    _finish_main_term(tree, entry, output, ggx, _source_f0(tree, entry))
-    tree['source_scope'] = 'Current Standard no-SpecRamp nonadvanced Silk ForwardLit blob493 ordinary term; F0 directly weights GGX. Additive Silk remains separate.'
+    _finish_main_term(tree, entry, output, ggx, _source_f0(tree, entry, entry.outputs['Specular Level']))
+    tree['source_scope'] = 'Standard without SpecRamp uses scalar or packed F0 directly for main and local GGX.'
     return tree
 
 
-def _number(values: dict[str, object], name: str) -> float:
-    value = values[name]
-    if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value):
-        raise ValueError(f'Standard source scalar must be finite: {name}={value}')
-    return float(value)
+def _layered_main(source: bpy.types.ShaderNodeTree, group: bpy.types.Node, features: tuple[str, ...],
+                  values: dict[str, object], ramp: bpy.types.Image | None) -> None:
+    tree, entry, output, ggx = _main_tree('EF Standard Layered Main GGX')
+    group.node_tree = tree
+    arithmetic: bpy.types.ShaderNodeTree = ggx.node_tree
+    result: bpy.types.Node = by_label(arithmetic, 'Current Skin GGX output')
+    for name, label, kind in (('Half', 'Normalize skin half vector', 'NodeSocketVector'),
+                              ('Alpha', 'Skin roughness source minimum', 'NodeSocketFloat')):
+        arithmetic.interface.new_socket(name=name, in_out='OUTPUT', socket_type=kind)
+        arithmetic.links.new(by_label(arithmetic, label).outputs[0], result.inputs[name])
+    level: bpy.types.NodeSocket = entry.outputs['Specular Level']
+    tint: bpy.types.NodeSocket | None = None
+    if '_UseAnisotropy' in features:
+        level, tint = anisotropy(source, tree, entry, output, ggx, values)
+    f0: bpy.types.NodeSocket = _source_f0(tree, entry, level)
+    mapped: bpy.types.NodeSocket = f0
+    if ramp is not None and '_ClearCoat' not in features:
+        mapped = _map_specular(tree, entry, output, ggx, f0, ramp)
+    spec: bpy.types.NodeSocket = color_mix(tree, 'MULTIPLY', 1., mapped, ggx.outputs['GGX'], 'Base specular', SECTION)
+    if tint is not None:
+        secondary: bpy.types.NodeSocket = color_mix(tree, 'MULTIPLY', 1., f0, tint, 'Shifted anisotropic lobe', SECTION)
+        spec = color_mix(tree, 'ADD', 1., spec, secondary, 'Main and shifted lobes', SECTION)
+    if '_ClearCoat' in features:
+        spec = clearcoat(source, group, entry, output, ggx, values, ramp, spec)
+    _write_main(tree, entry, output, ggx, mapped, spec, _main_weight(tree, entry))
+    tree['source_scope'] = 'Standard ForwardLit direct lobes with host tangents, lighting and implicit texture derivatives.'
 
 
 def build_standard_scalar_main_light(name: str, spec_ramp: bpy.types.Image) -> bpy.types.ShaderNodeTree:
@@ -150,25 +181,25 @@ def _static_scalar(socket: bpy.types.NodeSocket, seen: frozenset[int]) -> float:
 
 def attach_standard_main_light(tree: bpy.types.ShaderNodeTree, camera_forward: Vector,
     world_up: Vector, cp13_w: Scalar, layout: Callable[[bpy.types.NodeTree], None]) -> dict[str, object]:
-    """Append isotropic specular; identify unimplemented special lobes explicitly."""
+    """Attach the source direct-light variant without changing the shared physical surface."""
     if tree.get('source_shader') != 'HGRP/CharacterNPR' or any(n.label == LABEL for n in tree.nodes):
         raise ValueError(f'Expected an unpatched Standard source material: {tree.name}')
     values = json.loads(tree['source_floats'])
-    expected = {'_UseBumpMap': True, '_UseCharacterFur': False, '_Pantyhose': False}
-    for field, enabled in expected.items():
-        if (_number(values, field) > .5) != enabled:
-            raise ValueError(f'Standard ordinary GGX variant not implemented: {field}={values[field]}')
     keywords = set(source_keywords(tree))
+    fur: bool = bool(tree.get(FUR_LIGHTING))
+    if fur != ('_CHARACTER_FUR' in keywords) or fur != (values.get('_UseCharacterFur', 0.) > .5):
+        raise ValueError(f'Fur direct lighting requires matching source and shell occlusion: {tree.name}')
+    if '_PANTYHOSE' in keywords or ('_Pantyhose' in values and _number(values, '_Pantyhose') > .5):
+        raise ValueError(f'Standard pantyhose GGX not implemented: {tree.name}')
     mapped = _number(values, '_UseMetallicGlossMap') > .5
     ramped = _number(values, '_UseSpecRampMap') > .5
     if mapped != ('_METALLICSPECGLOSSMAP' in keywords):
         raise ValueError('Standard MetallicGlossMap source switch and keyword disagree')
     if ramped != ('_SPEC_RAMP_ON' in keywords):
         raise ValueError('Standard SpecRamp source switch and keyword disagree')
-    if '_NORMALMAP' not in keywords:
-        raise ValueError(f'Standard mapped keyword proof incomplete: {sorted(keywords)}')
-    if keywords & {'_CHARACTER_FUR', '_PANTYHOSE'}:
-        raise ValueError(f'Standard special branch is not ordinary GGX: {sorted(keywords)}')
+    bump: bool = _number(values, '_UseBumpMap') > .5
+    if bump != ('_NORMALMAP' in keywords):
+        raise ValueError(f'Standard normal switch and keyword disagree: {tree.name}/{sorted(keywords)}')
     special_features = tuple(field for field in ('_ClearCoat', '_UseAnisotropy') if _number(values, field) > .5)
     for field, keyword in (('_ClearCoat', '_CLEARCOAT'), ('_UseAnisotropy', '_ANISOTROPY_SPECULAR_ON')):
         if (_number(values, field) > .5) != (keyword in keywords):
@@ -180,8 +211,6 @@ def attach_standard_main_light(tree: bpy.types.ShaderNodeTree, camera_forward: V
         raise ValueError('Standard Silk switch/keyword disagree or advanced Silk is not implemented')
     if silk and not mapped:
         raise ValueError('Scalar Silk ordinary specular has no current variant proof')
-    if not ramped and not (silk and mapped and '_DIFF_RAMP_ON' in keywords):
-        raise ValueError('No-SpecRamp ordinary binding currently requires proved mapped nonadvanced Silk/DiffRamp variant')
     if not mapped:
         for field in ('_Specular', '_Metallic', '_Smoothness'):
             _number(values, field)
@@ -196,13 +225,25 @@ def attach_standard_main_light(tree: bpy.types.ShaderNodeTree, camera_forward: V
     if not math.isfinite(response) or not 0. <= response <= 1.:
         raise ValueError(f'Standard response weight is outside [0,1]: {response}')
     group = node(tree, 'ShaderNodeGroup', LABEL, SECTION)
-    if ramped:
+    if special_features:
+        _layered_main(tree, group, special_features, values, ramp_nodes[0].image if ramped else None)
+        layout(by_label(group.node_tree, 'Verified common isotropic arithmetic').node_tree)
+    elif ramped:
         factory = build_standard_mapped_main_light if mapped else build_standard_scalar_main_light
         group.node_tree = factory('EF Standard Ordinary Main GGX', ramp_nodes[0].image)
     else:
         group.node_tree = build_standard_no_spec_ramp_main_light('EF Standard Ordinary Main GGX - No SpecRamp')
+    if fur:
+        group.node_tree['source_scope'] = 'Plain Fur shell direct GGX and ramp with the dry normal, layer AO and transmission.'
     geo = node(tree, 'ShaderNodeNewGeometry', 'Standard source view', SECTION)
-    inputs = {'Normal': _upstream(surface, 'Normal'), 'View': geo.outputs['Incoming'],
+    normal: bpy.types.NodeSocket
+    if fur:
+        normal = _upstream(diffuse, 'Hemisphere Normal')
+    elif bump or surface.inputs['Normal'].is_linked:
+        normal = _upstream(surface, 'Normal')
+    else:
+        normal = by_label(tree, 'Normalize evaluated surface normal').outputs[0]
+    inputs = {'Normal': normal, 'View': geo.outputs['Incoming'],
               'Specular Albedo': _upstream(surface, 'Base Color'),
               'Perceptual Roughness': _upstream(surface, 'Roughness'), 'Metallic': _upstream(surface, 'Metallic'),
               'Specular Level': by_label(tree, 'R metallic / G specular / B AO / A smoothness').outputs['Green'] if mapped else _upstream(surface, 'Specular IOR Level'),
@@ -216,27 +257,27 @@ def attach_standard_main_light(tree: bpy.types.ShaderNodeTree, camera_forward: V
             tree.links.new(value, group.inputs[label])
         else:
             group.inputs[label].default_value = value
-    if ramped:
+    if 'Iridescent Mode' in group.inputs:
         group.inputs['Iridescent Mode'].default_value = _number(values, '_SpecRampIridescentMode')
     added = color_mix(tree, 'ADD', 1., _upstream(emission, 'Color'), group.outputs['Ordinary Specular'],
         'NPR bus plus ordinary Standard GGX', SECTION)
     tree.links.new(added, emission.inputs['Color'])
-    fidelity = 'host_isotropic_approximation' if special_features else 'verified_ordinary_isotropic_terms'
-    scope = ('Host isotropic SpecRamp/GGX lighting for a source special-specular material; '
-             'native anisotropic and clearcoat lobes are not reconstructed.'
-             if special_features else group.node_tree['source_scope'])
+    fidelity = 'source_layered_direct_terms' if special_features else 'verified_ordinary_isotropic_terms'
+    scope = group.node_tree['source_scope']
     group['lighting_fidelity'] = fidelity
-    group['unimplemented_specular_features'] = json.dumps(special_features)
+    group['unimplemented_specular_features'] = '[]'
     group['source_scope'] = scope
     layout(group.node_tree)
     layout(tree)
     return {'source_identity': tree['source_identity'], 'kernel': group.node_tree.name,
         'material_channels': 'metal-gloss RGBA' if mapped else 'scalar source specular/metallic/smoothness',
+        'normal_map_enabled': bump,
         'spec_ramp_enabled': ramped,
         'silk_additive_preserved': silk, 'npr_response_weight': response, 'remaining_physical_response_weight': 1. - response,
         'albedo_opacity_source_controls_unchanged': True,
         'lighting_fidelity': fidelity,
-        'unimplemented_specular_features': list(special_features),
+        'direct_specular_features': list(special_features),
+        'unimplemented_specular_features': [],
         'scope': scope,
         'limitations': ['outer PBR blend retained; ordinary source term is weighted only on NPR branch',
             'dry surface inputs; rain post-composition/environment BRDF are separate',

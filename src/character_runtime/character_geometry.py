@@ -81,25 +81,40 @@ def _matrix(value: object) -> Matrix:
     return result
 
 
+def _bind_residual(a: Matrix, b: Matrix) -> float:
+    return max(abs(x - y) for left, right in zip(a, b) for x, y in zip(left, right))
+
+
 def _unweighted_bind_parents(worlds: dict[str, Matrix], binds: dict[str, Matrix]) -> dict[str, Matrix]:
     """Recover unweighted joint rests from direct, co-located weighted children."""
     candidates: dict[str, list[tuple[str, Matrix]]] = {}
+    offsets: dict[str, list[Matrix]] = {}
     for path, bind in binds.items():
-        parent = path.rpartition('/')[0]
+        parent: str = path.rpartition('/')[0]
         if parent in binds or parent not in worlds:
             continue
-        local = worlds[parent].inverted() @ worlds[path]
+        local: Matrix = worlds[parent].inverted() @ worlds[path]
         if local.translation.length <= 1e-5:
             candidates.setdefault(parent, []).append((path, bind @ local.inverted()))
+        else:
+            offsets.setdefault(parent, []).append(bind @ local.inverted())
     result: dict[str, Matrix] = {}
     for parent, anchors in candidates.items():
-        reference = anchors[0][1]
-        for path, candidate in anchors[1:]:
-            residual = max(abs(a - b) for ra, rb in zip(reference, candidate) for a, b in zip(ra, rb))
-            if residual > .0005:
-                raise ValueError(f'Co-located skin joints disagree on parent rest: parent={parent}, '
-                                 f'anchors={anchors[0][0]},{path}, residual={residual}')
-        result[parent] = reference
+        reference: Matrix = anchors[0][1]
+        if all(_bind_residual(reference, pose) <= .0005 for _, pose in anchors[1:]):
+            result[parent] = reference
+            continue
+        # A twist joint can rotate at the bend pivot. Require independent offset
+        # children to agree on a unique rest without modifying any weighted bind.
+        siblings: list[Matrix] = offsets.get(parent, [])
+        matches: tuple[Matrix, ...] = tuple(
+            pose for _, pose in anchors if len(siblings) >= 2
+            and all(_bind_residual(pose, sibling) <= .0005 for sibling in siblings))
+        if len(matches) != 1:
+            detail: dict[str, float] = {path: _bind_residual(reference, pose) for path, pose in anchors}
+            raise ValueError(f'Ambiguous skin joint rest: parent={parent}, residuals={detail}, '
+                             f'offset_children={len(siblings)}, matches={len(matches)}')
+        result[parent] = matches[0]
     return result
 
 
@@ -124,8 +139,7 @@ def geometry_bind_layout(worlds: dict[str, Matrix], meshes: tuple[dict[str, obje
         for path, candidate in candidates.items():
             bind = inverse @ candidate
             if path in binds:
-                residual = max(abs(a - b) for r1, r2 in zip(bind, binds[path]) for a, b in zip(r1, r2))
-                if residual > .0005:
+                if _bind_residual(bind, binds[path]) > .0005:
                     overrides.setdefault(mesh_path, {})[path] = bind
             else:
                 binds[path] = bind

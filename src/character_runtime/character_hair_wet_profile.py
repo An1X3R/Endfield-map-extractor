@@ -9,7 +9,7 @@ from pathlib import Path
 import bpy
 
 from attach_character_weather_surface import linked_source, outgoing
-from character_node_graph import color_mix, math_node, node
+from character_node_graph import INVERSE_VIEW_Z, color_mix, math_node, node
 from character_hair_lighting import hair_cast_shadow_source
 from character_shader_uniforms import MARKER as UNIFORM_MARKER, resolve_shader_uniform_socket
 from character_weather_nodes import combine_vector, smoothstep, vector_math
@@ -204,7 +204,7 @@ def attach_hair_wet_before_snow(tree: bpy.types.ShaderNodeTree, snow: bpy.types.
         tree.links.new(distance, wet.inputs['View Distance'])
     projection = _camera_projection(tree, camera)
     tree.links.new(projection, wet.inputs['Camera Projection Y'])
-    camera_direction = coordinates(tree, _camera_vector(tree, 'VECTOR', (0., 0., 1.), 'Hair current camera positive Z'), (0, 2, 1), (1., 1., -1.), 'Hair camera direction in source world')
+    camera_direction = coordinates(tree, _camera_vector(tree, 'VECTOR', INVERSE_VIEW_Z, 'Hair current camera positive Z'), (0, 2, 1), (1., 1., -1.), 'Hair camera direction in source world')
     colors = json.loads(tree['source_colors'])
     alpha = _math(tree, 'MULTIPLY', base[0].outputs['Alpha'], float(colors['_BaseColor'][3]), 'Hair wet actual source alpha')
     alpha_factor = _math(tree, 'ADD', 1. - alpha_mode, _math(tree, 'MULTIPLY', alpha, alpha_mode, 'Hair wet alpha premultiply term'), 'Hair wet source diffuse alpha factor')
